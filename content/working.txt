@@ -1,0 +1,701 @@
+# mcp | working | 3 | MCP (Model Context Protocol)
+why: MCP is how most agents reach tools now. The July 2026 revision changed enough that older tutorials will mislead you.
+
+## The problem it solves
+Without a standard, M applications and N tools need up to M x N custom integrations. MCP makes it M + N: each application speaks the protocol once, and each tool is wrapped once.
+
+A **host** is the application the user sees. It runs **clients**, each connected to one **server**. A server offers three things: **tools** the model can call, **resources** it can read, and **prompts**, which are reusable templates. Messages use JSON-RPC, over stdio for local servers or Streamable HTTP for remote ones.
+
+MCP doesn't make a model better at choosing tools. Loading forty servers fills the context with definitions, and the tool design rules still apply.
+? What does MCP standardise?
++ How an application discovers and calls tools and reads data
+- How a model decides which tool is best for a given request
+- How several agents split up a task and share what they find
+- How tool results are ranked before they enter the context
+= It is an interface between applications and capabilities. Choosing tools, managing context and coordinating agents are still your job.
+
+## What changed in July 2026
+The **2026-07-28** revision made the core stateless.
+
+* The `initialize` handshake and the `Mcp-Session-Id` header are gone. Each request carries its own protocol version and capabilities.
+* Servers must implement `server/discover`.
+* Servers no longer send requests to the client. If a server needs input, it returns `input_required` and the client retries with the answer.
+* Long-running tasks moved into an extension.
+* Roots, sampling and protocol logging are deprecated, with at least twelve months of support.
+
+The gain is operational. Any server instance can answer any request behind an ordinary load balancer. If a server needs state across calls, it issues an explicit handle that comes back as a normal argument.
+? Under the 2026-07-28 spec, how does a server keep state across several calls?
++ It issues a handle that the client passes back as an argument
+- It stores the state against the `Mcp-Session-Id` header value
+- It keeps the state in the connection opened by `initialize`
+- It asks the client for the state by using a sampling request
+= Protocol sessions and the handshake were removed. Explicit handles make the state visible, and you have to treat them as untrusted input and check who is presenting them.
+
+## Security
+An MCP server is third-party code whose text goes straight into your model's context.
+
+* **Tool poisoning**: hidden instructions in a tool description.
+* **Rug pull**: a server changes its definitions after you approved them. Pin versions and alert on changes.
+* **Cross-server influence**: one server's description steers how another server's tools are used.
+* **Token misuse**: a server must accept only tokens issued for it, and never pass a client's token on to another API.
+
+Keep an inventory. Surveys keep finding agents connected to servers that security never heard about.
+? You approved a server last month. Today its tool description contains new instructions. What would have caught this?
++ Pinning the approved definitions and alerting when they differ
+- Requiring OAuth sign-in before the server accepts a connection
+- Running the server over stdio, so it stays on the local machine
+- Reading each of the tool results before the agent acts on them
+= This is a rug pull. Authentication tells you who the server is, not whether its content has changed. Hash the definitions and compare them on every load.
+? Why must an MCP server reject a token issued for a different service?
++ Accepting it lets one service's access be replayed at another
+- Tokens from other services use formats that can't be decoded
+- Other services' tokens expire sooner, which breaks long tasks
+- It would double-count usage against the user's rate limits
+= Checking the audience prevents a confused deputy. A server that accepts or forwards any valid token turns narrow access into broad access.
+
+# windows | working | 6 | Context windows and attention limits
+why: Window size is a capacity figure. This module covers what happens as you fill it.
+
+## The cost of length
+In standard self-attention every token compares itself with every earlier token, so compute for reading a prompt grows with the **square** of its length. Memory for the stored keys and values grows **linearly**, and it is held for as long as the request is active.
+
+Efficient kernels such as FlashAttention avoid building the full attention matrix in memory, which makes long contexts practical. They don't change the quadratic compute.
+? You double the prompt length. With standard attention, roughly what happens to the attention compute for reading the prompt?
++ It grows about four times
+- It grows about two times
+- It grows about eight times
+- It stays about the same
+= Attention compares pairs of tokens, so twice the tokens gives four times the pairs. The KV cache only doubles.
+
+## Capacity is not comprehension
+**Lost in the middle** is the finding that models often use information at the start and end of a long context better than information in the middle. Newer models show it less, but accuracy still tends to fall as contexts grow, more so when a task needs several facts combined or when there are similar distractors.
+
+Finding one odd sentence in a long text is an easy test, and most models pass it. It says little about reasoning over the same length. Test with your own task at your own length.
+? A model scores nearly 100% on needle-in-a-haystack at 1M tokens. What does that tell you about your 500K-token analysis task?
++ Little, as finding one planted fact is far easier than combining many
+- It will work well, since your task uses only half of the tested length
+- It will fail, since real tasks can only use a tenth of the tested length
+- It will work if the key facts are placed in the middle of the context
+= The test measures lookup. Analysis needs several facts related to one another among plausible distractors, and that degrades much earlier.
+
+## Cheaper attention, and its price
+**Sliding window attention** lets each token look only at the last W tokens. Cost becomes linear in length, and distant information can only travel through stacked layers. Many designs mix local layers with a few global ones. Others use sparse patterns, or linear-time alternatives such as state-space layers.
+
+Each saves work by assuming that some connections don't matter. When your task needs an exact detail from far back, that assumption may not hold.
+
+**Long context or retrieval?** Use long context for one bounded set of material that needs reading as a whole. Use retrieval for large or changing collections, for permissions, and where cost per query matters.
+? Which job suits long context better than retrieval?
++ Comparing clauses across one 80-page contract
+- Answering questions over two million tickets
+- Serving documents with per-user permissions
+- Looking up facts in a store updated hourly
+= One bounded document read as a whole plays to long context. Scale, freshness and access control all favour retrieval.
+? What does a pure sliding window model give up?
++ Direct access to tokens that lie further back than the window
+- The ability to generate output that is longer than its window
+- The use of a KV cache while it is generating new tokens
+- The ability to process several requests at the same time
+= Older information survives only as far as layers have passed it forward, so exact recall of distant details suffers.
+
+# memory | working | 8 | Agent memory systems
+why: Memory is what lets an agent improve with use. It is also a place where an attacker can wait.
+
+## Kinds of memory
+| Kind | Holds | Example |
+| Working | The current context window | This investigation so far |
+| Episodic | What happened, and when | "On 3 May we isolated web-03 and it was a false alarm" |
+| Semantic | Facts, detached from events | "web-03 runs the nightly scanner" |
+| Procedural | How to do things | A saved playbook or skill |
+
+A useful system turns episodes into facts. Ten false alarms caused by one scanner should become one semantic memory, not ten episodes retrieved every time.
+? "The finance team always uses VPN profile B" was learned from a dozen past cases. What kind of memory is it?
++ Semantic
+- Episodic
+- Working
+- Procedural
+= It is a general fact that no longer depends on any one event. The dozen cases behind it are episodic.
+
+## Writing is the hard part
+Retrieval gets the attention, but most memory problems begin when something is saved. Decide:
+
+* **What deserves saving.** Will it matter in a month? Saving everything buries what counts.
+* **How to update.** A new fact should replace the old one, not sit beside it.
+* **What to record alongside.** Source, date, and who or what wrote it.
+* **When to forget.** Expiry, and deletion on request, including from summaries built on the deleted fact.
+
+You don't always need a vector store. A few readable files or database rows per user often work better, because you can see and correct them.
+? A user moves from Pune to Chennai, and the agent later gives advice for both cities. What went wrong?
++ The new fact was added without replacing the old one
+- The retrieval step returned too few memories to the model
+- The embedding model could not tell the two cities apart
+- The context window was too small to hold both of the facts
+= Append-only memory builds up contradictions. Writes should look for an existing fact on the subject and supersede it.
+
+## Memory across sessions is an attack surface
+Anything written to memory is read later as trusted background. If an agent saves something from a hostile document, the attack outlives the session, and may move to other users if memory is shared.
+
+Keep memory separated by user and tenant in the storage layer. Record where each entry came from. Don't let content from untrusted sources write long-term memory without review. Treat what you retrieve as information, never as instructions.
+? Which control most directly limits the damage from a poisoned memory?
++ Recording each entry's source, so that you can trace and purge it
+- Encrypting the memory store, so attackers can't read its contents
+- Retrieving more entries, so that a bad one is likely outvoted
+- Summarising often, so that older entries are gradually blended
+= Provenance lets you find everything from one bad source and remove it. Summarising makes matters worse, because it mixes the poison into clean text.
+? How should you isolate memory between customers?
++ A tenant filter enforced in the storage layer for each query
+- An instruction telling the model to use only this tenant's data
+- A separate prompt template for each customer of the platform
+- A similarity threshold high enough to exclude other tenants
+= Isolation has to hold even when the model is confused or manipulated, so it belongs beneath the model.
+
+# multi | working | 9 | Multi-agent orchestration
+why: Multi-agent designs are popular and often unnecessary. The useful skill is knowing when they earn their cost.
+
+## Start with one
+One agent with good tools handles more than people expect, and all its context is in one place. Several agents add coordination, more tokens and more ways to misunderstand one another.
+
+There are three good reasons to split:
+
+* **Context**: a subtask reads a lot and returns a little.
+* **Parallelism**: independent branches, such as checking ten hosts.
+* **Isolation**: different permissions or trust, such as a reader without tools.
+
+"It mirrors our org chart" isn't a reason. Splitting by role (planner, writer, reviewer) often means that each handoff loses the detail the next one needs.
+? Which is the weakest reason to split one agent into several?
++ Each agent can then play a role from your existing team
+- One subtask reads 200 files and returns only a paragraph
+- Ten independent hosts can be checked at the same time
+- One part reads untrusted text and should have no tools
+= The other three change what the system can do: context, speed or privilege. Role-play adds handoffs without adding capability.
+
+## Router, supervisor, handoff
+| Pattern | Control | Suits |
+| Router | One classification, then a specialist takes over | Distinct request types |
+| Supervisor | A lead delegates, collects results and decides | Tasks that break into parts |
+| Handoff | Control passes between agents with the conversation | Support flows with stages |
+
+A router is cheap and easy to test, but a wrong first choice is hard to recover from. A supervisor is flexible, and it is a bottleneck: everything it learns comes through summaries.
+? Requests fall into four clear types, each needing one specialist and no coordination. Which pattern fits?
++ Router
+- Supervisor
+- Handoff chain
+- Open group chat
+= One classification is enough. A supervisor would stay involved in every step without adding anything.
+
+## Shared state and handoffs
+Sub-agents see only what they are given. "Look into the login issue" fails. A good brief has the goal, what is already known, the limits, the tools, and the format to return.
+
+Parallel **reading** is safe. Parallel **writing** is where things go wrong, because each agent makes decisions the others can't see, and the pieces don't fit together. Keep writing in one place where you can.
+
+Watch for errors that spread. One agent's guess becomes the next one's fact. Pass evidence along with conclusions, and mark what has been verified.
+? Two sub-agents write different halves of a report at the same time, and the halves contradict each other. What is the best fix?
++ Let sub-agents gather findings and have one agent do the writing
+- Give both agents a larger model so that their writing is better
+- Add a third agent that votes on which of the halves is correct
+- Have the two agents send each other a message after every line
+= Reading divides well and writing doesn't. A single writer keeps the decisions consistent.
+? Agent A guesses that a host is compromised. Agent B treats that as fact and isolates it. Which change helps most?
++ Pass the evidence and a verified or unverified label with each claim
+- Have agent B run on a stronger model than the one agent A runs on
+- Add an extra agent between them to rephrase A's message clearly
+- Reduce the number of messages agents can exchange during a run
+= This is a cascading failure. B needs to know that the claim was a guess, and to have the means to check it.
+
+# structured | working | 14 | Structured outputs and constrained decoding
+why: The moment another program reads a model's output, "usually valid JSON" stops being good enough.
+
+## Three levels of guarantee
+* **Asking**: "Reply in JSON." Mostly works, and fails at the worst moment.
+* **JSON mode**: the output parses, but may not match your fields.
+* **Constrained decoding**: the output matches your schema, by construction.
+
+Constrained decoding works while the text is being generated. At each step the schema or grammar determines which tokens could legally come next, and all others are **masked** by setting their probability to zero. The model picks only from legal tokens.
+? How does constrained decoding ensure that output matches a schema?
++ It blocks any token that would break the schema at each step
+- It validates the finished output and retries until one passes
+- It fine-tunes the model on many examples of the given schema
+- It repairs any invalid output with a second, smaller model
+= It works on the token probabilities during generation, so an invalid output can't be produced. Validate-and-retry is a separate technique, with no upper bound on attempts.
+
+## Valid isn't correct
+The schema guarantees shape, never truth. `{"severity": "low"}` can be perfectly valid and quite wrong.
+
+Things still go wrong around the edges:
+
+* The output hits the token limit and stops halfway. Check the stop reason.
+* The model refuses, and the refusal doesn't fit your schema.
+* A required field has no answer, so the model invents one. **Allow null or "unknown"** wherever the answer may be missing.
+
+Always validate meaning in code: dates in order, IDs that exist, totals that add up.
+? A required `cve_id` field keeps being filled with invented IDs when the source mentions none. What is the first fix?
++ Allow null in the schema, and say when it should be used
+- Add a regex so that only correctly formed CVE IDs are allowed
+- Lower the temperature so that the model stops being creative
+- Retry the request whenever the ID doesn't appear in the source
+= A required field leaves the model no honest answer. A regex would make the inventions look even more convincing. Checking that the ID exists is a good second step.
+? Your schema-constrained output sometimes fails to parse. What do you check first?
++ The stop reason, for output cut off by the token limit
+- The temperature, for a value too high for the schema used
+- The schema, for field names the model has not seen before
+- The system prompt, for a missing instruction to use JSON
+= Constrained output is valid only when complete. Truncation is the usual exception.
+
+## Designing the schema
+Fields are generated in order, so order affects quality. Put `reasoning` or `evidence` **before** `verdict`. The other way round, the model commits first and justifies afterwards.
+
+Keep schemas flat, name fields clearly and use enums. Very tight constraints can lower quality on hard reasoning, so for difficult tasks let the model think freely and then produce the structure as a second step.
+? In a schema with `verdict` and `evidence`, which order is better, and why?
++ Evidence first, so that the verdict can draw on it
+- Verdict first, so that the evidence stays on topic
+- Verdict first, since shorter fields should lead
+- Either, since the model sees the whole schema at once
+= Text is generated left to right. A verdict written first can't depend on evidence that doesn't exist yet.
+
+# reasoning | working | 15 | Reasoning models and test-time compute
+why: Thinking is now a dial you pay for by the token. This module is about when to turn it.
+
+## Spending compute at answer time
+Prompted **chain-of-thought** asks a model to work step by step. **Reasoning models** are trained, mostly with reinforcement learning on checkable problems, to do this at length unprompted: try, notice mistakes, back up, try again.
+
+It helps because each token gets a fixed amount of computation. Writing intermediate steps gives the model more computation and a place to store partial results.
+
+The thinking tokens are usually billed as output, and they add delay before the answer begins.
+? Why does generating intermediate steps improve accuracy on hard problems?
++ It gives the model more computation and holds partial results
+- It retrieves extra facts that weren't stored in the weights
+- It updates the weights slightly as each problem is worked out
+- It lowers the temperature as the chain of reasoning gets longer
+= Nothing is learned or retrieved. The model gains steps of computation and can build on what it has already written.
+
+## Verifiers and search
+Another way to spend compute is to generate several attempts and choose between them.
+
+* **Self-consistency**: sample many answers and take the most common.
+* **Best of n**: score each one with a verifier and keep the best.
+* **Verify and revise**: check, feed back the failure, try again.
+
+All of these depend on checking being easier than solving. Tests, parsers and proof checkers are excellent verifiers. A model judging open-ended prose is a weak one, and more samples may just find the answer that fools it.
+? For which task does generating 20 candidates and picking the best work well?
++ Writing a query that a parser and test data can check
+- Writing a strategy memo that a judge model will score
+- Choosing a product name that people will find appealing
+- Predicting how a competitor will respond in the spring
+= Best of n is only as good as the thing choosing. A parser and test data give a reliable signal, and the others offer opinion at best.
+
+## When it isn't worth it
+Extra thinking pays on multi-step problems: maths, difficult code, planning, analysis with conflicting evidence. It adds little to extraction, classification, formatting and simple lookup, and it can hurt by talking itself out of an obvious answer.
+
+Thinking can't supply a missing fact. If the information isn't in the context, more reasoning gives a better argued guess.
+
+Treat the budget as a setting to tune. Run your evals at several levels and pick the lowest one that holds quality. In an agent, think hard when planning and little on routine steps.
+
+The visible reasoning is not a dependable account of how the answer was reached, so don't treat it as an audit log.
+? A classifier labels 5 million short messages a day into six categories. Which setup is the sensible starting point?
++ A small model without extended thinking, checked by evals
+- A reasoning model with a high budget, for the best accuracy
+- A reasoning model with a low budget, sampled five times each
+- A large model with chain-of-thought added to every prompt
+= Simple, high-volume work rarely gains from reasoning, and the cost and delay multiply by five million. Escalate only the uncertain cases.
+? A model with a high thinking budget still gives the wrong contract end date. The contract isn't in the context. What helps?
++ Giving the model access to the contract itself
+- Raising the thinking budget to its maximum level
+- Sampling ten answers and taking the majority vote
+- Asking the model to double-check before it replies
+= The gap is information, not reasoning. All of the other options produce a more elaborate guess.
+
+# transformers | working | 16 | Transformer architecture
+why: You don't need to build one. Knowing how it works makes the limits on length, cost and speed feel obvious.
+
+## Attention in one pass
+Each token is turned into three vectors: a **query** (what am I looking for?), a **key** (what do I offer?) and a **value** (what do I pass on?). A token's query is compared with every key, the scores go through softmax to become weights, and the output is the weighted sum of the values.
+
+`Attention(Q, K, V) = softmax(QKᵀ / √d) V`
+
+Dividing by √d keeps the scores from growing with vector size. Without it, softmax becomes nearly all-or-nothing and learning stalls.
+
+In a generating model, a **causal mask** stops tokens looking at later ones, so the model can't see the answer while it is learning to predict it.
+? In self-attention, what decides how much token A draws from token B?
++ The match between A's query and B's key
+- The match between A's value and B's value
+- The distance between A and B in the text
+- The match between A's key and B's query
+= The query of the token doing the looking is compared with the key of the one being looked at. The value is what then gets passed along.
+? What is the purpose of dividing by √d?
++ It stops large scores from making softmax nearly all-or-nothing
+- It cuts the memory needed to store the matrix of attention scores
+- It makes sure that the weights for each of the tokens sum to one
+- It hides the later tokens so that they can't affect earlier ones
+= Dot products grow with dimension. Scaling keeps softmax in a range where gradients are useful. Softmax itself does the summing to one, and the mask hides later tokens.
+
+## Heads, layers and residuals
+**Multi-head attention** runs several smaller attentions side by side, each able to track a different relationship, then combines them. After attention, a **feed-forward network** processes each token on its own. Together they form a block, and models stack dozens.
+
+**Residual connections** add each block's input to its output. Each block then only has to learn a change, and gradients have a direct path back through a deep stack. **Normalisation** keeps the values in a steady range.
+
+In short, attention moves information between tokens, and the feed-forward layers transform it within each one.
+? Why do deep transformers need residual connections?
++ They give gradients a direct path back through many layers
+- They let tokens share information with their neighbours
+- They reduce the number of parameters in each of the layers
+- They stop the model from attending to the later tokens
+= Without the shortcut, signals and gradients degrade across dozens of layers. Sharing between tokens is attention's job.
+
+## Order, and why RNNs lost
+Attention by itself ignores order. **RoPE** (rotary position embedding) fixes this by rotating each query and key by an angle that depends on position. When two are compared, the result depends on the **distance** between them. Rescaling the rotations is also a common way to stretch a model to longer contexts.
+
+RNNs read one token at a time, so training couldn't be parallelised along the sequence, and information from far back faded as it passed through each step. A transformer compares all positions at once, which suits GPUs, and any token can reach any other directly. The price is the quadratic cost of attention.
+? What was the main practical advantage of transformers over RNNs for training at scale?
++ All positions can be processed at once on parallel hardware
+- They need less compute per sequence as the length increases
+- They need no information about the order of the tokens
+- They can be trained without any labelled or unlabelled text
+= RNNs must finish step t before t+1. Per sequence, attention in fact scales worse with length, but it parallelises, and that decided it.
+
+# tokens | working | 17 | Tokenization and embeddings
+why: You have picked embedding models already. This checks the parts beneath: why tokens behave oddly, and what a similarity score does and doesn't mean.
+flags: pre
+
+## From text to tokens
+Models read token IDs, not letters. **BPE** (byte-pair encoding) starts from characters or bytes and repeatedly merges the most frequent adjacent pair until the vocabulary is full. **SentencePiece** is a toolkit that works on raw text, treating a space as an ordinary symbol, and can use BPE or a unigram method. It doesn't need words separated by spaces.
+
+Several oddities come from this. Models miscount letters because they never see them. Code, logs, hashes and many non-English languages use more tokens for the same content. Each model family has its own tokenizer, so a token count from one doesn't carry over to another.
+? A page of base64 and hashes uses far more tokens than a page of English with the same number of characters. Why?
++ Random strings contain few of the frequent pairs that BPE has merged
+- Tokenizers add a special marker before every digit and every symbol
+- Hashes are encrypted, so the tokenizer has to decode them beforehand
+- Tokenizers count by bytes, and base64 needs several bytes per letter
+= BPE compresses common patterns. Random text has none, so it breaks into short pieces. Trim such fields before they reach the model.
+
+## Dense and sparse embeddings
+A **dense** embedding is a few hundred to a few thousand numbers, all in use, capturing meaning. It matches "car won't start" with "engine failure", and it can miss exact strings such as an error code.
+
+A **sparse** embedding has one dimension per vocabulary term, nearly all zero. BM25 weights terms by statistics. Learned versions such as SPLADE and ELSER also add related terms. These are strong on exact words, and you can see why something matched.
+
+BGE-M3 produces dense, sparse and multi-vector forms from a single model, which is why it suits hybrid search.
+? Users search for `0x80070005` and the dense index returns general pages about errors. What would fix this most directly?
++ Adding a keyword or sparse index beside the dense one
+- Moving to a dense model with a larger number of dimensions
+- Splitting the documents into much larger chunks of text
+- Raising the number of results that the dense index returns
+= A rare exact string has little meaning for a dense model to capture. Lexical matching is built for exactly this.
+
+## Reading similarity scores
+**Cosine similarity** compares direction and ignores length. If the vectors are normalised to length 1, cosine and dot product give the same ranking.
+
+Three cautions:
+
+* Scores aren't probabilities, and they don't compare across models. A 0.8 from one model may equal 0.5 from another. Set thresholds on your own data.
+* Similar isn't the same as relevant. "How do I enable MFA?" and "How do I disable MFA?" score very close.
+* Changing the embedding model means embedding everything again. Vectors from two models don't share a space.
+? You upgrade the embedding model for new documents only and leave the old vectors in place. What happens?
++ Searches mix two unrelated spaces, so rankings lose their meaning
+- Old documents rank slightly lower, but the results remain usable
+- The index converts the old vectors when each is first retrieved
+- Nothing changes, provided both of the models use 1,024 dimensions
+= Equal dimensions don't mean a shared space. Build a new index in full, test it, then switch over.
+? Your vectors are normalised to unit length. How do cosine similarity and dot product compare?
++ They give the same ranking
+- Cosine favours longer documents
+- Dot product favours longer documents
+- They often disagree on the top results
+= Cosine is the dot product divided by the lengths, and here the lengths are 1. Dot product favours longer vectors only when they aren't normalised.
+
+# inference | working | 18 | LLM inference mechanics
+why: Two phases with opposite bottlenecks explain nearly every latency and cost number you will see.
+
+## Prefill and decode
+**Prefill** reads the whole prompt in one parallel pass. It is limited by **compute**, and it sets the time to first token.
+
+**Decode** produces one token at a time. For each token the GPU has to read all the active weights and the cache from memory but does little arithmetic on them, so it is limited by **memory bandwidth**. It sets the speed at which text appears.
+
+So a long prompt delays the start, and a long answer extends the finish. A GPU with more arithmetic power but the same memory bandwidth barely speeds up decoding for one user.
+? For a single user, what usually limits token-by-token generation speed?
++ How quickly weights and cache can be read from memory
+- How many arithmetic operations the GPU can do per second
+- How fast the network can deliver tokens to the browser
+- How quickly the tokenizer turns IDs back into plain text
+= Each step moves many gigabytes to do little arithmetic. This is also why quantization speeds up decoding: there are fewer bytes to move.
+
+## The KV cache
+Without a cache, producing each token would mean recomputing attention inputs for the whole sequence. The KV cache stores the keys and values of earlier tokens so that each step handles only the new one.
+
+It takes memory in proportion to length and to the number of concurrent requests:
+
+`2 x layers x KV heads x head size x bytes x tokens`
+~ kv
+**Grouped-query attention** lets several query heads share one key and value head, which shrinks this directly.
+? What does the KV cache trade?
++ Memory, in return for not repeating work on earlier tokens
+- Accuracy, in return for faster processing of long prompts
+- Bandwidth, in return for smaller weights on each of the GPUs
+- Compute, in return for a smaller amount of memory per request
+= The results are the same as without it. The cost is memory that grows with every token and every concurrent user, and that often limits how many users a GPU can serve.
+
+## Sharing a GPU well
+Reserving cache space for each request's maximum length wastes most of it. **PagedAttention** borrows from operating systems: split the cache into small blocks, allocate them on demand, and keep a table that maps them. Blocks with the same prefix can be shared.
+
+**Continuous batching** adds and removes requests at every token step rather than waiting for a whole batch to finish, so short answers aren't held up by long ones.
+
+A long prefill can still stall everyone else's decoding. **Chunked prefill** splits it into pieces, and some systems run prefill and decode on separate machines.
+? What does continuous batching fix?
++ Finished requests holding their slots until the longest one ends
+- Requests with the same prefix each storing their own cache copy
+- Long prompts using up more memory than the GPU has available
+- Weights being loaded from disk again at the start of each batch
+= With static batches, one 2,000-token answer keeps finished neighbours waiting. Swapping at each step keeps the GPU full. Shared prefixes are PagedAttention's territory.
+? PagedAttention is most like which operating system idea?
++ Virtual memory with pages
+- Process scheduling by priority
+- File locking between writers
+- Interrupt handling by device
+= Fixed-size blocks, allocated on demand, mapped through a table, with sharing. The benefit is also the same: far less wasted memory.
+
+# serving | working | 19 | Serving and latency optimization
+why: You are more likely to choose and tune a serving stack than to write one. These are the terms and levers you will meet.
+
+## Measure the right latency
+* **TTFT**, time to first token: queueing plus prefill. It shapes how responsive the product feels.
+* **TPOT**, time per output token: decode speed. Beyond reading speed, people stop noticing.
+* **Total** is about TTFT + TPOT x output tokens.
+~ latency
+Throughput and latency pull against each other. Bigger batches serve more people and make each one wait a little longer. Quote the 95th percentile at a stated load, since an average from an idle server tells you nothing.
+
+In an agent, the user waits for every step in the chain, so total time per step matters more than TTFT.
+? An agent makes 12 sequential calls, each writing 400 tokens that no user sees. Which metric matters most?
++ Total time for each call, driven by the output length
+- TTFT, since the first token decides how fast it feels
+- The peak throughput of the server at its full batch size
+- The time that it takes to load the weights at start-up
+= Nobody is watching the first token. Shortening the outputs or running calls in parallel gives the biggest gain.
+
+## Prefix caching and speculative decoding
+**Prefix caching** keeps the KV cache of a shared beginning, such as a system prompt, so that later requests skip that prefill. It improves TTFT and input cost. It does nothing for decode speed.
+
+**Speculative decoding** has a small draft model guess several tokens. The large model checks them all in one pass, keeps those that fit, and corrects the first that doesn't. Done properly, the output distribution is the same as the large model's alone. Gains are best on predictable text and shrink when the server is busy, because the spare compute it uses is no longer spare.
+? What does correctly implemented speculative decoding do to output quality?
++ Nothing, since the large model verifies every token
+- It lowers it slightly, as the draft model is weaker
+- It raises it, as two models agree on each of the tokens
+- It varies, depending on how good the draft model is
+= The acceptance rule preserves the large model's distribution. A poor draft model costs you speed, not quality.
+? You turn on prefix caching for a 10,000-token system prompt. What improves?
++ Time to first token, while decode speed stays the same
+- Decode speed, while time to first token stays the same
+- Both of them equally, since less text is processed overall
+- Neither of them, but memory use on the server falls sharply
+= The saved work is prefill. Each output token still needs its own pass, and the cached prefix takes up memory.
+
+## Engines and routing
+**vLLM** and **SGLang** are the widely used open serving engines. Both offer continuous batching, paged cache management, prefix caching, quantized models and structured output. They leapfrog each other, so benchmark both on your model, your prompt lengths and your concurrency.
+
+For your own machine, tools built on llama.cpp, such as Ollama, are simpler and aren't designed for heavy concurrent use.
+
+**Model routing** sends each request to the cheapest model that can handle it. A router needs a quality check behind it, or savings turn into silent failures. A **cascade** is safer when answers can be checked: try the small model, verify, then escalate.
+? When does a cascade (small model first, escalate on failure) work best?
++ When a cheap check can tell if the small model succeeded
+- When most of the requests are too hard for the small model
+- When users need the lowest possible time to first token
+- When the two models come from the same model provider
+= Without a reliable check you don't know when to escalate. If most requests escalate, you pay twice and wait longer.
+
+# rag | working | 20 | RAG fundamentals
+why: You run retrieval in production, so begin with the questions and read only what you miss.
+flags: pre
+
+## Parsing comes first
+Everything downstream depends on the text you extract. A PDF table flattened into a stream of numbers can't be rescued by a better embedding model. Look at the parsed text for a sample of real documents before you tune anything.
+
+Keep structure: headings, table rows with their column names, page numbers, code blocks. Remove repeated headers and footers, which otherwise match everything.
+? Answers about figures in PDF tables are often wrong. Text questions work well. What do you inspect first?
++ The extracted text of the tables, before it is chunked
+- The similarity threshold used for all of the searches
+- The number of chunks passed to the model for each query
+- The choice of model used for writing the final answer
+= The failure follows a document feature, which points to parsing. If rows and columns were lost, nothing later can restore them.
+
+## Chunking
+A chunk has two jobs that conflict. For **search**, small and focused is better, because one vector has to represent the whole chunk. For **answering**, larger is better, because the model needs surrounding context.
+
+Split along structure (headings, paragraphs, functions) before you split by size. A few hundred tokens is a reasonable place to start, then test. **Overlap** keeps a sentence that straddles a boundary intact, at the cost of a larger index and near-duplicate results.
+~ chunks
+? Chunks are 2,000 tokens long and each covers several subjects. What is the likely effect on search?
++ Each vector blurs several subjects, so matches are weaker
+- Each vector becomes more exact, so matches are stronger
+- Search is slower, since each vector has more dimensions
+- Search is unchanged, as only the answer step is affected
+= One vector averages over everything in the chunk. Vector size is fixed by the model, whatever the chunk length.
+
+## Metadata, and RAG or fine-tuning
+Store source, date, version, type and access rights with each chunk. Filters then answer the parts that similarity can't: "current policy only", "this customer only", "last 30 days".
+
+Access rights must be filtered **at query time, before results reach the model**.
+
+| Need | Use |
+| Facts that change, or that need citing | RAG |
+| A consistent style, format or narrow skill | Fine-tuning |
+| Both | Both. They solve different problems |
+? A team wants the model to know this week's vulnerability advisories and cite them. What do you suggest?
++ RAG, since the facts change weekly and need sources
+- Fine-tuning each week on the newly published advisories
+- A larger model, which will have seen more advisories
+- Fine-tuning once, then prompting with the dates only
+= Fine-tuning is slow to refresh, can't cite, and is unreliable for individual facts. It is better suited to behaviour than to knowledge.
+? Search returns a document that the user isn't allowed to see. Where should that have been stopped?
++ In the query filter, before the text reached the model
+- In the prompt, by telling the model to respect access
+- In the output, by a filter that scans the final answer
+- In the interface, by hiding the link to that document
+= Once it is in the context it can leak through paraphrase, which output filters miss. Permissions belong in the query.
+
+# advrag | working | 21 | Advanced RAG
+why: Each technique here fixes a particular retrieval failure. Learn the failure, and the technique follows.
+flags: pre
+
+## Fixing the query
+What people type is often a poor search query. "What about the second one?" means nothing without the conversation.
+
+* **Rewriting** turns the message into a standalone query using the history.
+* **Decomposition** splits a compound question into separate searches.
+* **HyDE** asks a model to write a hypothetical answer, then searches with that, because an answer looks more like the target document than a question does. It can mislead when the model knows nothing about the subject and invents the wrong vocabulary.
+? In a chat, follow-ups such as "and for Linux?" return poor results. Which technique addresses the cause?
++ Rewriting the message into a standalone query
+- Adding a cross-encoder reranker to the results
+- Increasing the overlap between adjacent chunks
+- Switching the index from HNSW to a flat search
+= The query lacks its subject. Nothing downstream can recover meaning that was never sent to the index.
+? When is HyDE most likely to hurt?
++ When the subject is internal, and the model invents wrong terms
+- When the documents are long and written in a formal register
+- When the question is short and phrased in everyday language
+- When the index holds both keyword and dense representations
+= HyDE relies on the model producing realistic vocabulary. On private or novel subjects its guess can steer the search away from the right documents.
+
+## Fixing the chunk
+A chunk on its own may be ambiguous. "The limit was raised to 30 days" doesn't say which limit.
+
+**Contextual retrieval** uses a model to write a short note that places each chunk within its document, and adds it to the chunk before indexing for both vector and keyword search. It costs one model call per chunk at indexing time.
+
+**Parent-child chunking** searches small chunks and returns the larger section they came from. This resolves the conflict between searching small and answering large.
+? What does parent-child chunking achieve?
++ Precise matching on small text, with fuller text for the answer
+- Lower storage costs, since the parents replace all the children
+- Faster search, since only parent chunks are held in the index
+- Better filtering, since children inherit the parent's metadata
+= The small chunk finds the place and the parent supplies the context. Storage goes up slightly, not down.
+
+## Agentic RAG
+Here the model decides whether to search, what to search for, and whether the results are good enough to stop. This suits multi-step questions, where the second search depends on the first answer.
+
+It costs more time and tokens, and it varies more between runs. If one good search answers most of your questions, keep the simple pipeline and send only the hard ones to the agent.
+
+Add one technique at a time and measure **recall at k** on your own questions. Stacking five of them without measurement gives you a slow system that nobody can explain.
+? "Who manages the team that owns the service that failed on Friday?" Why does single-shot retrieval struggle?
++ Later searches depend on facts found by the earlier ones
+- The question is too long to fit in the embedding model
+- The answer needs a larger chunk size than is normal
+- The question has no keywords for a hybrid search to use
+= You can't search for the team before you know the service. Such chains need a loop, or a graph that already holds the links.
+
+# vectordb | working | 22 | Vector databases and indexing
+why: Your retrieval already depends on one of these indexes. The questions check whether you could defend its settings.
+flags: pre
+
+## Three index types
+| Index | How it searches | Strength | Cost |
+| Flat | Compares with every vector | Exact, no tuning | Slow at scale |
+| IVF | Groups vectors in clusters, searches the nearest few | Compact, quick to build | Needs training, and drifts as data changes |
+| HNSW | Walks a layered graph towards the query | Fast at high recall | Heavy on memory, slower to build |
+
+Up to perhaps a hundred thousand vectors, flat search is often fast enough, and it is always right. Use it as the reference when you measure the others.
+? You have 40,000 vectors and modest traffic. What is a sensible first choice?
++ A flat index, which is exact and fast enough at this size
+- An HNSW index, since it is the standard for all sizes
+- An IVF index with a large number of small clusters
+- A distributed vector database split into several shards
+= Approximate indexes solve a scale problem that you don't have yet. Exact search needs no tuning and can't miss anything.
+
+## Recall against latency
+Approximate search can miss true neighbours. **Recall at k** is the share of the true top k that it returned. Measure it against flat search on real queries.
+
+* HNSW: `ef_search` sets how widely it looks at query time. `M` sets links per node, and so memory. `ef_construction` sets build quality.
+* IVF: `nprobe` sets how many clusters are searched.
+
+Raise the query-time setting until recall stops improving, then check latency. Memory falls sharply with **vector quantization**, usually paired with rescoring the top results using full vectors.
+
+Index recall isn't answer quality. A perfect index over bad embeddings returns the wrong things reliably.
+? Users report missing results. Flat search over the same vectors finds them, but HNSW doesn't. What do you change first?
++ Raise `ef_search` so that each query explores more of the graph
+- Replace the embedding model with one trained on your own domain
+- Cut the chunk size so that each vector covers a single subject
+- Lower `M` so that the graph has fewer links and is quicker to walk
+= Flat search finding them shows that the embeddings are fine. The index is missing them, so widen its search. If flat also missed them, you would look at the embeddings or chunks.
+
+## Filtering at scale
+Combining a filter with approximate search is harder than it looks.
+
+* **Post-filtering** searches first, then drops what doesn't match. With a narrow filter you may end up with nothing.
+* **Pre-filtering** finds the matching items first, then searches them. Correct, but it can lose the benefit of the index.
+* **Filtered search** applies the filter during the graph walk. Most modern engines do some version of this.
+
+Test with your narrowest filter, such as your smallest tenant. That is where silent failures live. For strict separation between tenants, use separate partitions or indexes.
+? A search for a tenant that owns 0.1% of the data often returns no results, though matches exist. What is the likely cause?
++ The filter is applied after the search, which discards everything
+- The tenant's vectors were made with too few dimensions for search
+- The similarity metric is cosine when it ought to be dot product
+- The index was built with too many links for each of its nodes
+= The top 10 across all tenants rarely includes a small one, so post-filtering leaves nothing. Filter before or during the search.
+? How do you measure the recall of an approximate index?
++ Compare its results with an exact flat search on real queries
+- Ask users to rate how relevant the top results are to them
+- Compare its average latency with a published benchmark figure
+- Check that the similarity scores exceed a chosen threshold
+= Index recall is defined against the true nearest neighbours, and exact search gives you those. User ratings measure the relevance of the whole system.
+
+# hybrid | working | 23 | Hybrid search and reranking
+why: You have used hybrid search with sparse and dense vectors. Confirm the reasoning behind fusion and reranking.
+flags: pre
+
+## Why combine two searches
+**BM25** ranks by exact terms. It rewards rare words, gives diminishing credit for repetition, and adjusts for document length. It is excellent on names, codes and IDs, and blind to synonyms.
+
+**Vector search** handles paraphrase and is weak on exact strings.
+
+They fail in different places, so together they cover more. This is one of the most dependable improvements in retrieval, above all in fields full of identifiers, as security is.
+? Which query is BM25 most likely to handle better than dense search?
++ `CVE-2024-3094`
+- "laptop feels sluggish lately"
+- "how do I get back into my account"
+- "suspicious sign-in from abroad"
+= A rare exact identifier is ideal for lexical matching. The others depend on matching meaning across different wording.
+
+## Fusing the results
+BM25 scores have no upper limit, while cosine sits between -1 and 1, so you can't simply add them. **Reciprocal rank fusion** ignores scores and uses positions:
+
+`score = Σ 1 / (k + rank)`, usually with k = 60
+~ rrf
+Documents that do well in both lists rise. It needs no tuning, which makes it a strong default. A weighted sum of normalised scores can beat it, if you have labelled data to set the weights.
+? Why does RRF use ranks and not scores?
++ The two searches produce scores on scales that can't be compared
+- Ranks take up less storage than scores in each of the two indexes
+- Scores are not returned by most of the common vector databases
+- Ranks carry more information than the scores they are made from
+= Ranks throw information away, and that is the price paid for not needing to calibrate two unrelated scales.
+
+## Reranking
+A **bi-encoder** embeds query and document separately. Documents can be processed ahead of time, so it is fast, but the two never meet. A **cross-encoder** reads both together and scores the pair. It is much more accurate and far too slow to run on everything.
+
+So use a funnel: retrieve 50 to 200 candidates cheaply, rerank them, and keep the best 5 to 10.
+
+A reranker can only reorder what it receives. If the right document isn't among the candidates, improve the first stage.
+? Why not use a cross-encoder to search the whole collection?
++ It has to process each query and document pair at query time
+- It gives less accurate scores than a bi-encoder on long texts
+- It can't be used together with keyword search or with filters
+- It needs the whole collection to fit in its context window
+= Nothing can be computed ahead, so a million documents means a million model passes for every query. Reserve it for a shortlist.
+? You add a reranker over the top 50 and nothing improves. Checks show the right document is usually absent from the 50. What next?
++ Improve or widen the first stage, since reranking can't add results
+- Use a larger reranking model, since the present one is too weak
+- Rerank a second time, using a different model from the first pass
+- Cut the candidates to 20, so that the reranker has less to sort
+= Recall is set by the first stage. Look at hybrid search, query rewriting, chunking, or a larger candidate set.

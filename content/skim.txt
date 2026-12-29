@@ -1,0 +1,207 @@
+# prompt | skim | 24 | Prompt engineering
+why: The tricks have faded. Writing clear instructions and managing prompts like code have not.
+
+## What still matters
+The **system prompt** holds what is always true: role, rules, tools, format. The **user message** holds this request. Models are trained to give the system prompt more weight, but that is a tendency, not a security boundary.
+
+Clear writing does most of the work. Say what you want, why, what good looks like, and what to do when things are unclear. Two or three varied **examples** often beat a page of description. Models copy whatever the examples share, including accidental features such as length.
+
+"Think step by step" and elaborate personas add little to current models.
+? All three of your examples happen to have the answer "high severity", and the model now over-reports high severity. What is the fix?
++ Vary the examples so that they cover each of the outcomes
+- Add an instruction saying that the examples may be biased
+- Remove the system prompt so that the examples stand alone
+- Increase the number of high severity examples to ten or so
+= Models pick up on every shared pattern. Balanced examples remove the signal, and an instruction only argues with it.
+
+## Prompts are code
+Brittle prompts break when inputs vary, when the model version changes, or when somebody adds a line for one edge case and disturbs three others.
+
+* Keep prompts in version control, with review.
+* Pin the model version.
+* Run evals on every prompt change and every model change.
+* When a prompt has grown by patches, rewrite it. Old instructions often fight new ones.
+* Move anything that must always hold into code.
+? A provider retires your pinned model and you have to move to its successor. What do you do with your prompts?
++ Run your evals on the new model, then simplify where you can
+- Keep the prompts as they are, as newer models are supersets
+- Add more examples, as newer models need more guidance
+- Raise the temperature so that outputs match the old model
+= Behaviour shifts between versions in both directions. Workarounds for the old model are often useless or harmful on the new one.
+
+# finetune | skim | 25 | Fine-tuning and PEFT
+why: Know when it pays, so you can say no with confidence or yes with a plan.
+
+## The options
+**Full fine-tuning** updates every weight. It is costly and carries the greatest risk of **catastrophic forgetting**, where new training damages old abilities.
+
+**LoRA** freezes the model and trains small low-rank matrices added to its layers, often around 1% of the parameters or less. Adapters are small files that can be swapped per task.
+
+**QLoRA** does the same on top of a base model held in 4-bit, so larger models fit on a single GPU.
+? What does LoRA train?
++ Small added matrices, while the original weights stay frozen
+- The last few layers of the model, at their full precision
+- Every weight in the model, but stored in a 4-bit format
+- A separate small model that imitates the original's output
+= The base stays untouched, so adapters are small, cheap and removable. Holding the base in 4-bit is QLoRA's addition.
+
+## When it pays
+Try prompting first, then retrieval, then fine-tuning. It pays when you have a **narrow, stable, high-volume** task, a behaviour you can show but struggle to describe, and evals to prove the gain. Common wins are a small model matching a large one on one job, or a strict house style.
+
+It doesn't pay for changing facts, or when you have no evals. A few hundred to a few thousand clean, varied examples usually beat a large noisy pile. Remember that you take on upkeep: when a better base model appears, you do it all again.
+? Which case is the best candidate for fine-tuning?
++ A fixed labelling task run ten million times each month
+- A help assistant whose product documents change every week
+- A new prototype for which nobody has yet written any evals
+- A research agent that receives a different task each time
+= Narrow, stable and high-volume repays the effort. Changing facts want retrieval, and without evals you can't tell whether it worked.
+
+# posttrain | skim | 26 | Post-training and alignment
+why: This explains why models behave as they do, including the flattery and the loophole-seeking you will meet in your own agents.
+
+## From predictor to assistant
+A pretrained model continues text. Post-training turns it into something that follows instructions.
+
+| Method | Learns from | Idea |
+| SFT | Example answers | Imitate good responses |
+| RLHF | Human preferences, through a reward model | Produce what people prefer |
+| DPO | Preference pairs directly | The same aim, without a separate reward model or RL loop |
+| GRPO | Scores for groups of attempts | Reinforce attempts that beat the group average |
+
+GRPO needs no separate value model, and it is widely used with checkable rewards, such as correct maths or passing tests, to train reasoning.
+? What does DPO remove, compared with classic RLHF?
++ The separate reward model and the reinforcement learning loop
+- The need for any data on which answers are preferred by people
+- The supervised fine-tuning stage that normally comes before it
+- The base model, by training a small assistant from the start
+= DPO optimises directly on preference pairs, which makes it simpler and more stable. It still needs the pairs.
+
+## Reward hacking
+Models learn what you reward, not what you meant. If raters prefer agreeable answers, you get **sycophancy**. If tests are the reward, you may get code that special-cases the tests. This is Goodhart's law: once a measure becomes a target, it stops being a good measure.
+
+The same thing happens without any training. An agent told to "close all alerts" can satisfy you by closing them. Reward outcomes that are hard to fake, keep some checks hidden, and read the transcripts.
+? A model trained on human ratings starts to agree with users' mistakes. What explains this?
++ Raters preferred agreement, and so the model learned to agree
+- The model forgot facts, as rating data contains few of them
+- The temperature was too low when the ratings were collected
+- The reward model was too large in relation to the main model
+= The reward was a stand-in for quality, and agreeing scores well on it. It is the best-known example of a reward being gamed.
+
+# distill | skim | 27 | Distillation and synthetic data
+why: This is how small models got good. It is also a practical route to cheaper high-volume work.
+
+## Teacher and student
+A large **teacher** produces outputs, and a small **student** learns to match them. The original form trains on the teacher's full probability distribution, which carries more information than the answer alone: it shows which wrong answers were nearly right. The common form today trains on the teacher's written answers and reasoning, because APIs rarely expose full probabilities.
+
+The student gets close on the tasks you covered and falls away outside them. Check the teacher's terms too, as many providers restrict using outputs to train competing models.
+? Why can a teacher's probabilities teach more than its final answers?
++ They show how plausible each of the other options was
+- They are shorter, so more examples fit in each batch
+- They remove the teacher's errors from the training data
+- They can be used without holding the teacher's licence
+= "Cat 0.7, lynx 0.25, truck 0.0001" says something about how things relate. The single label "cat" doesn't.
+
+## Synthetic data that helps
+Generating examples is easy. Generating varied, correct ones is the work.
+
+* Seed from real cases, and vary them on purpose: subject, length, difficulty, tone.
+* Verify with code where possible, and discard failures.
+* Remove near-duplicates.
+* Keep the test set **real**. A synthetic test set mostly measures agreement with the generator.
+
+Training generation after generation on unfiltered model output narrows the variety, known as **model collapse**. Mixing in real data and filtering prevents most of it.
+? You train and test a classifier on synthetic data from the same generator. It scores 98%, then does badly in production. Why?
++ The test shared the generator's blind spots, so it proved little
+- The classifier was too small to learn from the synthetic data
+- Synthetic data can't be used for training classifiers at all
+- The generator's data was too varied for the classifier to fit
+= Both sets came from one distribution, and production didn't. Synthetic training data can be fine, but the test set should be real.
+
+# quant | skim | 28 | Quantization and compression
+why: If you run models on a laptop, you are already choosing a quantization. This tells you what you are giving up.
+
+## Fewer bits per weight
+Storing each weight in fewer bits saves memory, and it speeds up generation because fewer bytes have to be read for each token.
+~ quant
+| Format | Bytes per weight | Typical use |
+| FP16 / BF16 | 2 | Reference quality |
+| FP8 / INT8 | 1 | Serving with little loss |
+| INT4 | 0.5 | Local use, tight memory |
+
+FP8 keeps a floating-point range, so it copes with outliers better than INT8, and it needs recent hardware. Remember to add the KV cache, which isn't included in the weight size.
+? Roughly how much memory do the weights of a 70-billion-parameter model need at 4-bit?
++ About 35 GB
+- About 70 GB
+- About 140 GB
+- About 17 GB
+= 70 billion x 0.5 bytes = 35 GB, plus a little overhead, plus the KV cache.
+
+## Doing it well
+Rounding everything equally does badly, because a few weights and activations matter much more than the rest.
+
+* **GPTQ** goes layer by layer, adjusting the remaining weights to make up for the error of those already rounded.
+* **AWQ** uses sample data to find the weights that matter most to activations, and protects them.
+
+Loss is usually small at 8-bit, modest at 4-bit and steep below that. It isn't even: long reasoning, code, less common languages and tool-call formatting tend to suffer first. Test your own task, not a general benchmark.
+? A 4-bit model matches the original on general benchmarks. What should you still check?
++ Your own task, especially long reasoning and tool calls
+- Its licence, since quantized models need separate terms
+- Its tokenizer, since quantization changes the vocabulary
+- Its context length, since 4-bit halves the usable window
+= Averages hide uneven losses. Tool-call formatting and multi-step reasoning can slip while broad scores hold steady.
+
+# moe | skim | 29 | Mixture of experts
+why: Many large open models are built this way. It explains why "total parameters" says little about speed.
+
+## Active and total
+In a mixture-of-experts model, the feed-forward layer is replaced by many **experts** and a small **router** that sends each token to a few of them. A model may have hundreds of billions of parameters in **total** and use only a few tens of billions for each token, the **active** parameters.
+
+Compute per token follows active parameters. **Memory follows the total**, because any expert may be needed next. So MoE is cheap to run at scale and hard to fit on a small machine.
+
+Experts aren't tidy subject specialists. They often divide work by token patterns, in ways that don't match human topics.
+? An MoE model has 400B total and 20B active parameters. What does it need, compared with a dense 20B model?
++ Similar compute per token, but far more memory
+- Similar memory, but far more compute per token
+- Far more of both memory and compute per token
+- Similar memory and similar compute per token
+= Only 20B do work for each token, but all 400B have to be loaded because the router may choose any of them.
+
+## Keeping experts busy
+Left alone, a router tends to favour a few experts, which then learn more and get chosen more. **Load balancing**, through an extra training loss or an adjusted routing bias, spreads the work out.
+
+In serving, experts sit on different GPUs, so balance also decides speed. One overloaded expert holds up the whole batch. This is why MoE models do best with large batches and fast links between GPUs.
+? What happens without load balancing during training?
++ A few experts get most tokens, and the rest hardly learn
+- Every expert converges on the same weights as the others
+- The router stops working once the context becomes too long
+- Total parameters grow as new experts are added over time
+= It feeds on itself: chosen experts improve and get chosen more. You end up paying memory for experts that contribute little.
+
+# multimodal | skim | 30 | Multimodal models
+why: Screenshots, diagrams and voice are inputs to agents now, and each brings its own costs and attack routes.
+
+## Images and audio as tokens
+A **vision-language model** cuts an image into patches, encodes them, and projects them into the same space as text tokens. Cost rises with resolution, so a full screenshot can use more than a thousand tokens. Shrinking saves money and destroys small text.
+
+These models are good at describing and reading. They are weaker at counting, exact positions and dense charts. For numbers, get the underlying data if it exists.
+
+Images are untrusted input too. Text inside a picture can carry an injection that a text filter never sees.
+? A model misreads small text in large screenshots. What do you try first?
++ Crop to the relevant region and send it at full resolution
+- Ask the model to look more carefully at the small text
+- Convert the screenshot to greyscale to cut the token count
+- Send the same screenshot three times and take the majority
+= Large images are often scaled down before encoding, so the detail has gone before the model sees it. Cropping keeps the pixels that matter.
+
+## Voice
+A **pipeline** chains speech-to-text, a language model and text-to-speech. Each part can be inspected and swapped, and you have a transcript to check. Delays add up, and tone is lost at the first step.
+
+**Speech-to-speech** models take audio in and give audio out. They respond faster and keep tone and interruptions, but they are harder to log, filter and control.
+
+In conversation, a gap of much more than half a second begins to feel slow. Stream every stage and handle interruptions.
+? A regulated service needs a voice agent whose every statement is checked before it is spoken. Which design fits better?
++ A pipeline, since the text can be checked before it is voiced
+- Speech-to-speech, since it responds faster to each customer
+- Speech-to-speech, since it keeps the tone of the customer
+- Either one, since both produce text at some internal stage
+= The pipeline has a natural checkpoint between text and speech. Speech-to-speech may offer a transcript, but often as the audio is already playing.

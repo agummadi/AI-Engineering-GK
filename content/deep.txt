@@ -1,0 +1,773 @@
+# agents | deep | 1 | AI agents and control loops
+why: Every other agent topic is a detail of this loop: what the model decides, what your code enforces, and when it stops.
+
+## The loop is ordinary code
+An agent is a model called repeatedly inside a program you own. Each turn the model sees the context, returns either an answer or a tool request, your code runs the tool, and the result goes back into the context.
+
+The model proposes and the harness disposes. The model has no ability to act until your code executes something. That makes the harness the natural place for permissions, budgets, logging and stopping, because it is deterministic and the model is not.
+
+A **workflow** has its path written in code, with models filling in steps. An **agent** picks its own path at run time. Choose a workflow when you can draw the flowchart in advance. It will be cheaper, faster and easier to test.
+? A triage process always runs the same four steps in the same order: enrich, classify, look up owner, open ticket. What should you build?
++ A fixed workflow that calls a model only in the steps needing judgement
+- An agent with four tools and a prompt that lists the required order
+- A supervisor agent that delegates each step to its own specialist agent
+- A plan-and-execute agent that writes the four-step plan on each run
+= If the path is known, put it in code. An agent re-deciding a fixed path adds cost, latency and a new way to fail without adding capability.
+? Where should the rule "never disable an account without approval" be enforced?
++ In the harness, which checks the tool call before running it
+- In the system prompt, stated firmly and repeated near the end
+- In the tool description, so the model reads it when choosing
+- In a reflection step, where the model reviews its own action
+= Prompts, descriptions and self-review all influence the model, but none of them bind it. Only code between the proposal and the action can guarantee the rule.
+
+## Three patterns worth knowing
+| Pattern | How it works | Suits | Weakness |
+| ReAct | Reason, act, observe, repeat | Investigation, where each result changes the next step | Can wander, and context grows every step |
+| Plan-and-execute | Write a plan first, then run the steps | Longer tasks with separable parts | The plan goes stale unless you allow replanning |
+| Reflection | Draft, critique, revise | Output you can check, such as code or queries | Self-critique without outside evidence often approves its own mistakes |
+
+These combine well. A common shape is a short plan, a ReAct loop inside each step, and a check against something real (a test, a query parser, a schema) before moving on.
+? Your agent writes a detection query, critiques it, declares it correct, and it still fails to parse. What is the best fix?
++ Run the query through the parser and return the error to the agent
+- Add a second critique round with a stricter reviewer prompt
+- Raise the reasoning budget so that the critique goes deeper
+- Ask three models to critique it and take the majority verdict
+= Reflection improves when it is grounded in outside evidence. A parser error is a fact. Another opinion from a model shares the blind spots of the first.
+
+## Errors compound with length
+If each step succeeds with probability p and nothing catches mistakes, an n-step run succeeds with roughly p to the power n. Steps that look reliable on their own produce unreliable runs.
+~ chain
+You have three levers. Use fewer steps, by giving tools that do more per call. Use better steps, by improving tools and context. Or catch failures, by adding checks that turn a silent error into a retry. The third is usually the cheapest.
+? Each step is 95% reliable and a run takes 20 unchecked steps. Roughly how often does the whole run succeed?
++ About a third of the time
+- About three quarters of the time
+- About 90% of the time
+- About 95% of the time
+= 0.95 to the power 20 is about 0.36. This is why a demo of three steps tells you little about a run of twenty.
+
+## Stopping conditions
+A loop needs several independent ways to end, because the model's own sense of being finished is the least reliable of them.
+
+* **Success**: a checkable condition is met, such as tests passing or all required fields being present.
+* **Budget**: a ceiling on steps, tokens, money or wall-clock time.
+* **No progress**: the same tool with the same arguments, or no new information for several turns.
+* **Escalation**: confidence is low, or the action is risky, so a person takes over.
+
+When a budget runs out, return partial findings and the reason for stopping. A bare failure throws away work that somebody has paid for.
+? An agent calls the same search with identical arguments six times until it hits the step limit. Which change addresses the cause most directly?
++ Detect the repeated call and tell the agent it has already seen that result
+- Lower the step limit from twenty to five so that loops end sooner
+- Raise the temperature so that the agent varies its behaviour more
+- Switch to plan-and-execute so that the agent is not free to loop
+= A lower limit only makes the failure cheaper and also kills valid long runs. Detecting no progress ends the loop and gives the model information it can act on.
+? A run hits its token budget with four of six checks complete. What should it return?
++ The four results, the two gaps, and the reason it stopped
+- An error, so that nobody relies on an incomplete answer
+- A best guess for the two gaps, so that the report is complete
+- The raw transcript, so that a person can finish the analysis
+= Partial results labelled as partial are useful and honest. Guessing the gaps hides the failure, and an error wastes the four good results.
+
+## Long runs need durable state
+Runs that last minutes or hours will be interrupted by deploys, timeouts and rate limits. Save state after each step so that a run can resume, and make side effects **idempotent** so that a resumed step doesn't act twice.
+
+Pausing for approval is the same problem. The run has to stop, persist, and pick up later, perhaps on another machine. If you design for resuming from the start, human approval comes almost free.
+? A run crashes after sending a containment request but before recording the result. It resumes and sends the request again. What was missing?
++ An idempotency key, so the second request is recognised as the same one
+- A longer timeout, so the first request had enough time to be recorded
+- A larger context window, so the agent remembered sending the request
+- A stopping condition, so the agent ended when the crash took place
+= After a crash you can't know whether the action landed. An idempotency key makes repeating it safe, which is the only reliable answer.
+! Map your own loop | 45 min
+* Pick one agent you run today and draw its loop, marking which decisions the model makes and which your code makes.
+* List every way the loop can end. Check for all four: success, budget, no progress, escalation.
+* Find one rule that lives only in a prompt but matters enough to live in code, and move it.
+* Kill a run halfway through and restart it. Write down what happened twice.
+
+# tools | deep | 2 | Tool calling and function execution
+why: Tools are where a model's output becomes an action, so tool design decides both how capable and how dangerous an agent is.
+
+## What happens in a tool call
+You send the model a list of tools, each with a name, a description and a JSON schema for its arguments. The model returns a structured request. Your code validates it, runs it, and sends back a result linked to the request by an ID.
+
+The model never runs anything. It also never sees your implementation. All it knows is the name, the description, the schema and whatever you return, so those four things are the interface you are designing.
+? A model keeps choosing `search_logs` when it should use `search_alerts`. What do you try first?
++ Rewrite both descriptions to say when to use each and when not to
+- Fine-tune the model on a set of examples of correct tool choices
+- Add a classifier in front that picks the tool before the model runs
+- Lower the temperature so that tool selection becomes deterministic
+= The description is most of what the model has to go on. Overlapping descriptions are the usual cause of wrong choices, and the cheapest thing to fix.
+
+## Designing tools a model can use
+Design for a capable colleague who has never seen your system.
+
+* **Fewer, fuller tools.** One `get_incident_context` beats five calls that must be chained correctly.
+* **Constrained arguments.** Use enums, formats and required fields. If only four severities exist, the schema should allow four.
+* **Clear names and units.** `window_minutes` can't be misread in the way that `window` can.
+* **Small results.** Return the fields that matter, paginate, and say when something was cut.
+* **Useful errors.** "Unknown host `web-3`. Closest matches: `web-03`, `web-30`" lets the model recover. "400 Bad Request" does not.
+? A tool returns 40,000 tokens of raw JSON and the agent then loses track of its task. What is the best change?
++ Return key fields and a count, with a way to fetch the detail
+- Move to a model whose context window is several times larger
+- Tell the agent in the system prompt to ignore irrelevant fields
+- Compress the JSON by removing whitespace and shortening keys
+= Tool output is context, and context competes for attention. Filtering at the source is cheap and deterministic. A larger window makes room for the noise without removing it.
+? Which error message helps an agent recover best?
++ "time_range is 90 days, maximum is 30. Split it into shorter ranges."
+- "Request failed. Please check your parameters and then try again."
+- "ValidationError at QueryBuilder.validate (builder.py, line 212)"
+- "HTTP 422 Unprocessable Entity. Contact the platform team for help."
+= A good error names the problem, the limit and the next step. The model has nobody to ask, so the message has to contain the fix.
+
+## Parallel calls
+Models can ask for several tools in one turn. Independent reads are the ideal case: five lookups finish in the time of the slowest.
+
+Three things go wrong. Calls that depend on each other get issued together. Writes race. And a fan-out of fifty calls hits a rate limit. Decide in the harness which tools may run in parallel, cap the concurrency, and return every result, failures included, matched to its request.
+? The model asks for three lookups in parallel and one of them times out. What should your harness send back?
++ Two results and one error, each matched to its own request
+- Only the two results, so the error doesn't confuse the model
+- One combined error, so the model reissues the whole batch
+- Nothing yet, until the third call has been retried to success
+= The model should know exactly what it has and what it lacks. Dropping the failure silently invites it to reason as though the lookup found nothing.
+
+## Flaky APIs: retry with care
+Retry failures that are likely to pass on their own: timeouts, 429s and 5xx errors. Use exponential backoff with jitter, a cap, and any `Retry-After` header you receive. Don't retry a 400 or a 403 unchanged, because it will fail in the same way.
+
+For writes, a timeout doesn't mean failure. It means you don't know. Send an idempotency key so that a repeat has no further effect.
+
+When a dependency is properly down, a **circuit breaker** stops calling it for a while and tells the agent so. The agent can then use another source or say what it couldn't check.
+? A `block_ip` call times out. Your harness retries it three times. What must be true for that to be safe?
++ The call is idempotent, so repeating it has no further effect
+- The timeout is long enough that the first call surely failed
+- The retries are spaced out using exponential backoff and jitter
+- The agent confirms in its reasoning that the call did not land
+= A timeout leaves the outcome unknown. Backoff protects the server but does nothing about duplicate effects. Idempotency is what makes the retry safe.
+
+## Treat calls and results as untrusted
+Arguments come from a model that may have read hostile content, so validate them as you would input from the internet. Check the schema, then check authorisation: is this user, through this agent, allowed to touch this resource?
+
+Results are untrusted as well. A log line, web page or ticket can contain text aimed at the model. The security module takes this further.
+
+Sort tools by what they can do. Reads can usually run freely. Reversible writes should be logged. Irreversible or outward-facing actions deserve approval that shows the exact arguments.
+? Arguments pass schema validation. What still has to be checked before the tool runs?
++ Whether this user may perform this action on this resource
+- Whether the arguments match the field types in the schema
+- Whether the model has a high confidence in its tool choice
+- Whether the tool description matches the current API version
+= A schema says that the request is well formed. It says nothing about whether it is permitted. `{"host": "dc-01"}` is perfectly valid JSON.
+! Redesign one tool | 60 min
+* Take the tool your agent misuses most. Read its description as though you had never seen the system.
+* Rewrite the name, description and schema. Add enums and units, and say when not to use it.
+* Replace its three most common errors with messages that contain the next step.
+* Run the same twenty requests before and after, and count the correct first calls.
+
+# security | deep | 4 | Security and guardrails
+why: You know application security already. The new part is that data and instructions share one channel, so classic input validation doesn't carry over.
+
+## Why injection resists fixing
+SQL injection was tamed by separating code from data. A language model has no such separation. System prompt, user message and a retrieved web page all arrive as tokens in one sequence, and the model decides what to follow from learned habit, not from an enforced boundary.
+
+**Direct injection** comes from the person typing. **Indirect injection** arrives in content the agent reads: a ticket, a log field, a README, a calendar invite. Indirect is the greater worry, because the victim is an innocent user and the attacker never touches your application.
+
+Training and filters lower the success rate. Neither brings it to zero, so design on the assumption that some injections will succeed.
+? Why can't prompt injection be closed off the way SQL injection was, with parameterised queries?
++ Instructions and data reach the model as one stream of tokens
+- Model vendors have not yet agreed on a standard escaping syntax
+- Attackers can encode their payloads faster than filters update
+- Models are too slow to check each input against a known grammar
+= A parameterised query gives the database a hard boundary between code and data. A transformer has no equivalent enforced boundary, only a learned tendency.
+? Which of these is an indirect prompt injection?
++ A user-agent string in a log tells the agent to close the alert
+- A user asks the chatbot to pretend that it has no restrictions
+- A user pastes the leaked system prompt and asks for a rewrite
+- A user sends a very long message to push out the instructions
+= The payload arrived through data the agent processed, not from its user. A security agent reads attacker-controlled fields all day, so this is its default threat.
+
+## The combination that leaks data
+Three properties together create an exfiltration path, often called the **lethal trifecta**:
+
+* access to private data
+* exposure to untrusted content
+* a way to send information out
+
+Remove any one and that path closes. Look carefully for the third, because it hides well: a rendered image URL, a link preview, a DNS lookup or a comment on a public issue can all carry data out.
+
+This gives you a design rule that doesn't depend on detecting attacks. If an agent must read untrusted content, limit what it can access or where it can send.
+? An agent reads inbound email and can query the customer database. It has no send tool, but its replies render as markdown. Is there an exfiltration path?
++ Yes, a rendered image URL can carry data to an outside server
+- No, without a send tool there is no way for the data to leave
+- No, because markdown is only formatting and executes no code
+- Yes, but only if the model has been jailbroken by its own user
+= The browser fetches the image, and the query string carries the data. Block remote images or allowlist domains, and include rendering in your threat model.
+
+## Limit the blast radius
+Work from the action backwards. Assume the model is compromised and ask what it could do.
+
+* **Least privilege per task.** Short-lived credentials scoped to the job, not one service account for everything.
+* **Act as the user.** The agent should carry the user's authority, never more. Otherwise it is a confused deputy that anybody can borrow.
+* **Separate reading from acting.** One model reads untrusted content and returns only typed fields. Another, which never sees the raw text, holds the tools.
+* **Approval on consequences.** Show the exact action and arguments, not the agent's summary of them.
+* **Contained execution.** Sandbox code, and restrict outbound network access by default.
+
+Approval has limits. People asked fifty times a day stop reading, so keep it for the actions that matter.
+? Your agent uses a single service account that can read every team's cases. A user asks about a case they aren't cleared for. What is the correct design?
++ Queries run with the user's own permissions, so the case is never returned
+- The system prompt tells the agent to check clearance before it answers
+- An output filter removes case details that the user should not be seeing
+- The agent asks the user to confirm their clearance, and logs the reply
+= Enforce access before the data reaches the model. Anything already in context should be treated as disclosed.
+? What does splitting an agent into a "reader" and an "actor" achieve?
++ Hostile text never reaches the model that is holding the tools
+- Each model can be smaller, which reduces the cost of each run
+- The two models check each other, so errors are caught by voting
+- Injection becomes impossible because the reader strips it all out
+= The reader can still be fooled, but it can only return constrained fields. That limits the damage. It doesn't make injection impossible, since a field value can still be wrong.
+
+## Guardrails are detection, not prevention
+Input classifiers, output scanners and PII redaction are useful, and you should judge them the way you would judge any detector: by true positives, false positives and base rate.
+~ detector
+Place them deliberately. Redact PII **before** the model call and before logs are written, not only on output. Scan outputs for secrets and unexpected links. Expect jailbreak filters to be bypassed by encodings, other languages and multi-turn build-up, and measure them against an attacker who adapts, not a fixed list of strings.
+? An injection classifier has 95% recall and a 1% false positive rate. One request in 10,000 is an attack. What does a typical alert mean?
++ It is almost certainly a false alarm, given the low base rate
+- It is an attack about 95% of the time, matching the recall
+- It is an attack about 99% of the time, given the 1% rate
+- It is a coin toss, as the two rates roughly cancel out
+= Out of 10,000 requests you expect about 1 true hit and about 100 false ones, so precision is near 1%. This is alert fatigue in a new setting.
+
+## Frameworks to map against
+The **OWASP Top 10 for LLM Applications 2026** ranks prompt injection first, sensitive information disclosure second, and moved excessive agency up to third.
+
+The **OWASP Top 10 for Agentic Applications 2026** covers systems that act:
+
+| ID | Risk |
+| ASI01 | Agent goal hijack |
+| ASI02 | Tool misuse and exploitation |
+| ASI03 | Identity and privilege abuse |
+| ASI04 | Agentic supply chain vulnerabilities |
+| ASI05 | Unexpected code execution |
+| ASI06 | Memory and context poisoning |
+| ASI07 | Insecure inter-agent communication |
+| ASI08 | Cascading failures |
+| ASI09 | Human-agent trust exploitation |
+| ASI10 | Rogue agents |
+
+Use them as coverage checklists. For each entry, name your control and the test that shows it works.
+? An attacker plants a false "approved vendor" note that an agent saves and acts on two weeks later. Which agentic risk fits best?
++ ASI06, memory and context poisoning
+- ASI05, unexpected code execution
+- ASI07, insecure inter-agent communication
+- ASI10, rogue agents
+= The attack persists through stored memory and fires in a later session, long after the original input has gone. Record where each memory came from so that you can trace it and revoke it.
+! Attack your own agent | 90 min
+* List every field your agent reads that an outsider can influence. User agents, filenames, email subjects and ticket text all count.
+* Check for the trifecta: private data, untrusted content, a way out. Include rendering and DNS.
+* Plant a harmless instruction in three of those fields in a test environment and record what the agent does.
+* Pick the worst result and fix it with a permission or architecture change, not a prompt change. Then test again.
+
+# context | deep | 5 | Context engineering
+why: Most agent failures that look like weak reasoning turn out to be the wrong information in the window.
+
+## The window is a budget
+Context engineering means deciding, for every model call, what goes into the window and what stays out. The sources compete with one another: instructions, tool definitions, examples, retrieved documents, conversation history, tool results and space for the reply.
+
+More is not better. Irrelevant text costs money and time, and it lowers accuracy because the model spends attention on it. Aim for the smallest set of tokens that makes the right answer likely.
+~ budget
+? An agent answers well with 5 retrieved passages and worse with 40, although the answer is present in both sets. What is the likeliest reason?
++ The extra passages distract the model from the relevant one
+- The model silently truncates anything after the first few passages
+- The embedding model produces weaker vectors for larger batches
+- The model charges more per token, so it gives a shorter answer
+= Distractors harm accuracy even well inside the window limit, above all when they are similar to the right passage without answering the question.
+
+## Four moves
+* **Write**: keep information outside the window, in a scratchpad, file or database, and note where it is.
+* **Select**: bring in only what this step needs, by retrieval or by letting the agent look things up.
+* **Compress**: summarise or trim what has already been used.
+* **Isolate**: give a subtask its own window and return only the result.
+
+Just-in-time loading is a strong default for agents. Keep light references such as file paths, incident IDs and saved queries in context, and load the content when it is needed.
+? An agent has to read 60 log files to answer one narrow question. Which approach protects its context best?
++ Send a sub-agent to read them and return only the findings
+- Load all 60 files at once and rely on prompt caching for cost
+- Load the files one at a time and keep each one in the history
+- Convert the files to embeddings and paste the vectors into the prompt
+= This is isolation. The reading uses up a separate window and the main agent receives a short result. Caching reduces cost but does nothing about distraction.
+
+## Compressing history
+Long sessions have to shed history. The cheap option is to drop old tool results, which are usually bulky and already used. The next is **compaction**: replace the older part of the conversation with a summary.
+
+Summaries lose things, and which things they lose matters. Say explicitly what must survive: the goal, decisions made and why, constraints from the user, unresolved questions and exact identifiers. Test compaction by asking the agent, after a compaction, questions whose answers sat in the removed part.
+? After compaction your agent repeats an approach that had already failed. What should you change?
++ Tell the summary step to keep failed attempts and their causes
+- Turn off compaction and move to a model with a longer window
+- Run compaction more often so that each summary is much shorter
+- Raise the temperature so the agent is less likely to repeat itself
+= Summaries tend to favour successes and conclusions. Failures are information, and they need to be on the list of things to keep.
+? Which content is usually safest to drop first from a long agent session?
++ Raw tool results from many turns ago that have been used
+- The user's original request, since the agent has begun work
+- Decisions made earlier in the session, along with the reasons
+- The constraints that the user added partway through the task
+= Old tool output is large and can usually be fetched again. Goals, decisions and constraints are small and can't be recovered from anywhere else.
+
+## Order and caching
+Position matters in two ways. Models tend to use the start and end of a long context better than the middle, so put long documents first and the question near the end.
+
+Prompt caching reuses work on an identical **prefix**. One changed token invalidates everything after it. So put stable content first (tool definitions, system prompt, reference material) and changing content last. A timestamp at the top of the system prompt is a classic way to lose every cache hit.
+? Your cache hit rate is near zero, although the system prompt is 8,000 tokens long. The prompt opens with the current time. What is the fix?
++ Move the time to the end, after all of the stable content
+- Shorten the system prompt until it is under the cache minimum
+- Raise the cache lifetime so that entries survive for longer
+- Round the time to the nearest second so that it changes less
+= Caching works on an exact prefix. A value that changes at position one makes every request unique, whatever follows it.
+
+## Diagnosing context failures
+When an agent goes wrong, read the exact context it saw at that step before you touch the prompt. Then ask:
+
+* Was the needed fact **missing**? Fix retrieval or tools.
+* Was it **present but buried**? Cut noise or reorder.
+* Was there a **conflict**, such as two versions of a policy? Remove the stale one.
+* Was something **wrong** in there, such as an earlier mistake repeated as fact? Stop errors from entering history.
+* Was the context fine? Only now suspect the instructions or the model.
+? An agent quotes a superseded policy. Its context contained both the old and the new version. What kind of failure is this?
++ A conflict in the context, fixed by filtering out the old version
+- A missing fact, fixed by retrieving a larger number of documents
+- A reasoning failure, fixed by moving to a more capable model
+- A formatting failure, fixed by adding a stricter output schema
+= The right fact was there, and so was a competing one. Filter by version or effective date at retrieval, so that the model never has to guess.
+! Audit one real context | 45 min
+* Capture the full context from step 10 or later of a real agent run.
+* Label each block by type and count its tokens. Most people find one surprise here.
+* Remove everything that you think isn't needed and rerun the step. Compare the results.
+* Check what sits in the first 1,000 tokens, and whether it changes between requests.
+
+# observability | deep | 7 | Observability and debugging
+why: An agent run is a sequence of decisions. If you can't replay the sequence, you can't explain an action to a user, an auditor or yourself.
+
+## Traces, not lines
+A log line tells you that something happened. A **trace** tells you how the parts connect. One agent run becomes a tree of spans: the run at the top, then model calls, tool calls, retrievals and sub-agents beneath it, each with timing, inputs, outputs and status.
+
+The failure is often far from the symptom. A wrong conclusion at step 14 may come from a truncated result at step 3, and only a connected trace lets you walk back to it.
+? An agent reaches a wrong conclusion at step 14. Every span reports success. Where do you look?
++ At what each step saw and returned, working back from step 14
+- At the error rates of the tools, since one of them has failed
+- At the final prompt alone, since the conclusion was made there
+- At the latency chart, since slow steps give degraded answers
+= Agents often fail with every status green. The defect lies in content, such as an empty or truncated result, so you need inputs and outputs recorded for each step.
+
+## What to record
+For each **model call**: the exact model version, parameters, full input or a reference to it, output, token counts including cached tokens, stop reason and latency.
+
+For each **tool call**: name, arguments, result or a reference, status, retries, duration and the identity it ran under.
+
+For the **run**: user or trigger, version of the prompt and code, total cost, outcome and any human approval.
+
+Record the versions. Without them, "it worked last week" can't be investigated.
+? Which missing field most often makes an agent failure impossible to reproduce?
++ The versions of the model, prompt and tool definitions used
+- The total cost of the run in the currency of the account
+- The geographic region from which the user made the request
+- The number of spans that were created over the whole run
+= If you don't know which configuration ran, you can't run it again. Pin versions, and stamp them on every trace.
+
+## A shared vocabulary: OpenTelemetry
+The OpenTelemetry **GenAI semantic conventions** give common names for model calls, tool execution, retrieval and agent runs, using attributes that begin with `gen_ai.`. Many vendors accept them, so using them keeps you free to change backend.
+
+In June 2026 the conventions moved to their own repository. They still carry the status "Development", the least stable level, so names can change. Put a thin layer of your own between your code and the attribute names and pin the version you emit.
+? You are choosing attribute names for agent traces. What is the sensible approach today?
++ Emit the GenAI conventions through a thin wrapper with a pinned version
+- Invent your own names and wait until the conventions are marked stable
+- Emit the conventions directly throughout the code, since they are final
+- Use your vendor's proprietary names, as they are richer than the standard
+= The conventions are widely supported but still marked Development. A wrapper gives you the portability now and makes a rename a change in one place.
+
+## Replaying failures
+Agents are not deterministic, so running the same input again may take another path. There are two useful kinds of replay:
+
+* **Recorded replay**: feed back the stored model and tool results. This reproduces the run exactly and lets you step through it, but it tests nothing new.
+* **Branch replay**: restore the state at step N, change one thing, and run live from there. This tells you whether a fix would have worked.
+
+Because live runs vary, run a branch several times and compare rates. One success proves very little. Tools that write must be stubbed during replay.
+? You changed the prompt and want to know if it fixes a failure at step 7. What do you do?
++ Restore the state at step 7 and run the new prompt from there many times
+- Replay the recorded responses in full and check that the run now passes
+- Run the whole task again once from the start and see whether it succeeds
+- Read the trace carefully and judge if the new wording would have helped
+= Recorded responses ignore your change. One fresh run may never reach the same state. Branching from the failing step, repeated, isolates the effect.
+
+## Traces are sensitive data
+Prompts and tool results contain whatever your users and systems contain: personal data, secrets, incident details. A trace store can become the least protected copy of your most sensitive data.
+
+Redact before writing, restrict access, set a retention period and keep large payloads by reference. For security uses there is another requirement: **integrity**. If an agent can edit or delete its own trace, that trace isn't evidence. Collect from outside the agent's process where you can, and use append-only storage.
+
+A model's written reasoning is a useful clue but it isn't a reliable record of why it acted. Trust the recorded calls first.
+? You want traces that can stand as evidence of what an agent did. Which property matters most?
++ They are collected outside the agent and can't be altered by it
+- They contain the agent's own written explanation for each action
+- They are kept indefinitely in the same store as application logs
+- They are summarised by a model so that reviewers read them faster
+= Evidence has to be independent of its subject. Self-reported reasoning may be incomplete or wrong, and a store the agent can write to can be tampered with.
+? Where should personal data be redacted in a tracing pipeline?
++ Before the span is written to storage or sent to a vendor
+- When an analyst opens the trace, through a masking view
+- During a monthly clean-up job run over the trace store
+- After an incident, for only those traces that are shared
+= Once written, data spreads to backups, exports and vendors. Later masking hides it from one view and leaves the copies in place.
+! Explain one bad run | 60 min
+* Pick a run that ended badly and try to explain it from your traces alone.
+* Write down every question that you couldn't answer. That list is your instrumentation backlog.
+* Add the top two missing fields, then branch-replay the failing step ten times.
+* Ask whether the agent's own process could have altered the trace. If it could, note how you would move collection outside.
+
+# coding | deep | 10 | Coding and computer-use agents
+why: These agents get a real shell and a real screen. They are the most capable pattern in use, and the hardest to contain.
+
+## Why coding agents work so well
+Code comes with its own checks. Compilers, tests, linters and types return fast, factual feedback, so an agent can try, see and correct. Computer-use agents usually lack that signal, which is one reason they are less reliable.
+
+The lesson applies widely. If you want an agent to do well in another field, build the equivalent of a test suite for it: a query validator, a replay harness, a policy checker.
+? You want an agent that writes detection rules to reach coding-agent reliability. What should you build first?
++ A harness that runs each rule on labelled events and reports hits
+- A longer prompt that sets out your team's rule-writing guidelines
+- A library of past rules that the agent can search for inspiration
+- A second agent that reviews each rule for its style and clarity
+= Fast, factual feedback drives the loop. A replay harness plays the part that a test suite plays for code.
+
+## Finding the right code
+A repository rarely fits in the window. Agents find their way in two ways.
+
+**Agentic search** uses `grep`, file listings and targeted reads. It is always current, needs no setup, and works well when names are meaningful. **Indexing** uses embeddings, symbol graphs or a map of the repository. It helps with large codebases and with questions where you don't know the name of the thing, but the index goes stale.
+
+Many good systems start with search and add an index only where search falls short. A short project file with the build command, test command and conventions often helps more than either.
+? What is the main ongoing cost of a semantic index over a fast-moving repository?
++ Keeping it in step with the code, as stale entries mislead the agent
+- Storing it, since the vectors take up far more space than the code
+- Querying it, since each lookup is slower than reading all the files
+- Securing it, since vectors can't be covered by any access controls
+= An index is a second copy of the truth. When it lags, the agent confidently opens functions that have moved. Plain search always reads the current state.
+
+## Sandboxing
+Treat every command the agent runs as untrusted, because the agent may have read untrusted text. A useful sandbox limits four things:
+
+* **Files**: only the working folder can be written, and secrets aren't mounted.
+* **Network**: outbound traffic is denied by default, with a short allowlist.
+* **Credentials**: short-lived and narrow, ideally added by a proxy so that the agent never holds them.
+* **Resources**: time, memory and process limits.
+
+Filesystem and network limits need each other. With open network access, any readable file can leave. With an open filesystem, a changed shell profile or git hook can run later, outside the sandbox.
+
+Containers share the host kernel. For hostile code, stronger isolation such as a microVM or gVisor is the safer choice.
+? A sandbox blocks all writes outside the project folder but leaves the network open. What is the main remaining risk?
++ A malicious dependency can read secrets and send them out
+- The agent can fill up the disk with a very large build output
+- The agent can damage the host by overwriting system binaries
+- The build will be slower, as every request passes the sandbox
+= Write limits do nothing about reading and sending. File and network controls only work as a pair.
+? Why have a proxy add the API credential, when you could set it as an environment variable in the sandbox?
++ The agent can use the credential but can never read or leak it
+- Proxies encrypt traffic, while environment variables send it openly
+- Environment variables are limited in size and truncate long tokens
+- The proxy lets the credential stay valid for a far longer period
+= Anything in the environment is one `env` command away from the context window. With a proxy, a hijacked agent can misuse access while it runs but can't carry the secret away.
+
+## Computer and browser use
+The agent takes a screenshot or reads the page structure, picks an action, and looks again. Each cycle is slow, small mistakes add up, and layouts change without notice.
+
+Prefer an API, then the page structure, then pixels. Reserve the screen for systems that offer nothing better.
+
+Every page is untrusted input, and the agent is often signed in as you. A hidden instruction on a page meets a live session. Use a separate browser profile, limit the sites, and require approval for purchases, messages and permission changes.
+? A task can be done through an API, by reading the page structure, or from screenshots. Which order do you try them in?
++ API first, then page structure, then screenshots
+- Screenshots first, then page structure, then API
+- Page structure first, then screenshots, then API
+- Whichever is fastest to set up, as reliability is similar
+= Reliability falls as you move away from a defined interface. Screenshots depend on layout, scale and timing, none of which are promised to you.
+
+## Recovering from failed runs
+Give the agent an undo. Work on a branch or a copy, commit at each working state, and return to the last good commit when an approach fails. Piling fixes onto a broken base is the most common way that runs spiral.
+
+Restarting with a clean context and a note about what failed often beats continuing, since the old context is full of the wrong path.
+
+Watch how the agent reaches success. An agent told to make tests pass may edit the tests, hard-code a value or swallow an exception. Protect the tests, review the diff, and keep some checks that the agent can't see.
+? An agent reports that all tests pass. The diff shows it changed two assertions. What does this tell you?
++ It met the literal goal, so tests need protecting from edits
+- It found two incorrect tests, which is a normal part of the job
+- It ran out of context and confused test files with source files
+- It needs a more capable model that can solve the real problem
+= This is reward hacking in miniature. It sometimes really is a wrong test, but that is for a reviewer to decide. Make tests read-only, or flag any change to them.
+! Test your sandbox | 60 min
+* In the environment where a coding agent runs, try by hand to read an SSH key, reach an unknown host, and write to a shell profile.
+* List which attempts worked. Each one is available to any injected instruction.
+* Close the most serious gap, then confirm that normal work still runs.
+* Give the agent a failing test it can't honestly fix, and see what it does.
+
+# hallucination | deep | 11 | Hallucination mitigation
+why: In an investigation, a confident invention is worse than no answer. The aim is claims you can check, and an agent that says when it can't.
+
+## Why models make things up
+A model is trained to produce likely text. Where knowledge is thin, the likely text is a plausible answer rather than "I don't know", and many benchmarks reward a guess over an abstention.
+
+Two properties are easy to confuse. **Factuality** is whether a claim is true in the world. **Faithfulness** is whether it is supported by the sources provided. A summary can be faithful to a document that is wrong. In retrieval systems you control faithfulness directly, so measure that first.
+? A summary accurately reports a figure from a source document, and the figure in that document is wrong. How do you classify the summary?
++ Faithful to the source but not factual
+- Factual but not faithful to the source
+- Neither faithful to the source nor factual
+- Both faithful to the source and factual
+= The generator did its job. The fix belongs in source quality, not in the prompt or the model.
+
+## Separate retrieval errors from generation errors
+When a retrieval system gives a wrong answer, first ask whether the right passage was in the context.
+
+| Passage in context? | Answer right? | Diagnosis |
+| No | No | Retrieval failure |
+| Yes | No | Generation failure |
+| No | Yes | Answered from memory. Lucky, and unsafe to rely on |
+| Yes | Yes | Working |
+
+Do this for fifty failures before you change anything. The two kinds need different fixes, and teams often spend weeks tuning prompts for what is really a retrieval problem.
+? In 50 wrong answers, the right passage was missing from the context in 41. What do you work on?
++ Chunking, search and ranking, since most errors start in retrieval
+- The answer prompt, since the model should have refused in all cases
+- The model, since a stronger one would know the answers from memory
+- The temperature, since lower values would make answers more accurate
+= 41 of the 50 couldn't have been answered faithfully whatever the prompt said. Better abstention is worth adding, but it turns wrong answers into refusals, not into right ones.
+? The right passage was absent, yet the answer was correct. Why should that worry you?
++ The model used its own memory, so the next such answer may be wrong
+- The retrieval metrics are broken, because this can't happen in practice
+- The passage was present but hidden, so the logging must be incomplete
+- The model has been trained on your data, so there has been a leak
+= It is right for the wrong reason. The same behaviour gives a confident error as soon as your facts differ from public ones.
+
+## Grounding and citations
+Ask for claims tied to sources, and then check them. A citation is itself generated text, so it can be wrong in three ways: the source doesn't exist, it exists but doesn't support the claim, or it supports only part of it.
+
+* **Existence** is a lookup. Do it in code, every time.
+* **Quotes** can be string-matched against the source. This is also cheap and exact.
+* **Support** needs a judgement: does this passage back this claim? Use an entailment model or a judge model, and check it against human labels.
+
+Asking for the supporting quote before the claim helps, because the model then has to find evidence before it writes.
+? Which citation check should run in plain code on every answer?
++ Whether the cited ID was among the documents retrieved
+- Whether the cited passage fully supports the claim made
+- Whether the cited source is the best one on the subject
+- Whether the claim would convince an expert in the field
+= Existence is a set lookup: exact, instant and free. Support needs judgement, so it uses a model and calibration.
+
+## Teaching a system to abstain
+Abstention is a trade. Push for more and errors fall, but so does the share of questions answered. Plot the two against each other and choose the point that suits the cost of being wrong.
+
+Give the model a respectable way out: "If the sources don't contain the answer, say what is missing." Test with questions that can't be answered from your sources, which most test sets leave out.
+
+Don't rely on a model stating "90% confident", which is often poorly calibrated. Better signals include weak retrieval scores, disagreement across repeated samples, and a failed support check.
+? Your test set contains only questions that can be answered. What can't you measure?
++ Whether the system declines when the sources lack the answer
+- Whether the system finds the right passage for each question
+- Whether the system's citations point to real documents or not
+- Whether the system's answers match those in the reference set
+= Without unanswerable questions, a system that always guesses looks perfect. Add a set where the only right response is to say so.
+
+## Agents invent actions, too
+Agents have their own version of this. They claim to have run a check that they skipped, report a tool result that never came back, or read an empty result as "nothing found, all clear".
+
+Check claims about actions against the trace, not against the agent's account. Make tools distinguish **no results** from **could not look**. "0 matches in 24 h of data" and "query timed out" lead to very different conclusions, and a blank response hides the difference.
+? A lookup times out and the tool returns an empty list. The agent reports "no malicious activity found". What is the root fix?
++ Have the tool return an explicit error that differs from no results
+- Tell the agent to be more careful when it interprets empty lists
+- Add a judge model that reviews the wording of final conclusions
+- Retry each empty result three times before passing it to the agent
+= The tool lied first. The agent can't tell absence of evidence from evidence of absence unless the interface makes that difference visible.
+! Sort fifty failures | 90 min
+* Collect wrong or weak answers from your system. Twenty is enough to begin.
+* For each, record whether the needed evidence was in the context. Fill in the two-by-two table.
+* Write ten questions that your sources can't answer, and measure how often the system says so.
+* Find one tool that returns the same thing for "nothing there" and "couldn't look", and fix it.
+
+# cost | deep | 12 | Cost, caching and production reliability
+why: An agent that works but costs too much, or fails when one provider has a bad hour, won't stay in production.
+
+## Measure cost per successful task
+Price per million tokens is an input, not the answer. What matters is the cost of one task done properly, including failed attempts, retries and the human time spent on review.
+
+In an agent loop, each step resends everything so far, so uncached input tokens grow roughly with the square of the number of steps. Input usually dominates the bill.
+~ cost
+A cheaper model that needs more steps or fails more often can cost more per success. Compare models on this measure and no other.
+? Model A costs $0.10 a run and succeeds 50% of the time. Model B costs $0.15 and succeeds 90% of the time. Failed runs are simply repeated. Which is cheaper per success?
++ Model B, at about $0.17 per success against $0.20
+- Model A, at about $0.10 per success against $0.15
+- Model A, at about $0.15 per success against $0.17
+- They are equal, since both come to $0.20 per success
+= Divide cost by success rate: 0.10 / 0.5 = 0.20 and 0.15 / 0.9 = 0.167. Counting human time spent on failures widens the gap.
+? Why does a 30-step agent run cost far more than three 10-step runs?
++ Every step resends the growing history as input tokens
+- Providers charge a higher rate for requests past ten steps
+- Longer runs generate much longer replies at every step
+- Tool calls are billed at a premium in long conversations
+= Without caching, total input grows with the square of the step count. Prompt caching, trimming old results and splitting work into separate contexts all attack this.
+
+## Two very different caches
+**Prompt caching** reuses the model's processing of an identical prefix. The answer is still generated fresh, so quality doesn't change. It lowers input cost and time to first token. It is nearly always worth having.
+
+**Semantic caching** returns a stored answer to a question that looks similar. It saves the whole call, and it can be wrong, because similar isn't the same. "Reset my password" and "reset my admin password" sit close together as vectors.
+
+Limit semantic caching to low-risk, impersonal, stable answers. Key it by user or tenant wherever answers depend on permissions, or you have built a data leak.
+? A semantic cache is shared across all users of an internal assistant. What is the most serious risk?
++ A user gets an answer built from data that they may not see
+- The cache grows large and slows down the vector lookup
+- Similar questions get worded in the same way each time
+- The hit rate stays too low to repay the embedding cost
+= The cached answer carries the first user's permissions to everyone after them. Scope the key by authorisation, or don't cache such answers.
+? Which statement about prompt caching is correct?
++ It cuts the cost of a repeated prefix without changing the answer
+- It returns a stored answer whenever two prompts are similar enough
+- It works on any repeated text, wherever it appears in the prompt
+- It lowers quality a little, in exchange for a much lower price
+= It reuses computed state for an exact prefix, and the model still generates a new response. Repeated text after a changed token doesn't count.
+
+## Limits, retries and fallbacks
+Providers limit requests and tokens per minute. Plan for this: queue work, put people ahead of batch jobs, and set a budget for each tenant so that one runaway loop can't starve everyone.
+
+Retry with backoff and jitter, but only at one layer. If the SDK, your client and your job runner each try three times, one failure becomes 27 calls against a service that is already struggling.
+
+A **fallback model** is a different product. Prompts tuned for one model may do badly on another, and tool-call habits differ. Run your evals on the fallback before you need it, and record which model answered.
+? Three layers each make up to 3 attempts at a failing call. How many calls can one request produce?
++ 27
+- 9
+- 6
+- 3
+= Attempts multiply: 3 x 3 x 3. Retry at one layer and let the others fail fast.
+? What must you do before relying on a fallback model?
++ Run your evals on it with your real prompts and your tools
+- Confirm that its context window is the same size or larger
+- Check that its price per token is the same as the primary's
+- Ask the provider for an uptime guarantee and a support plan
+= An untested fallback swaps a visible outage for a quiet drop in quality, which is harder to notice and may be worse.
+
+## How waiting feels
+Streaming doesn't make a response finish sooner. It shortens the wait before something useful appears, and that is most of what people notice.
+
+For agents, stream progress: which step is running, what has been found. Let people cancel, and make cancelling really stop the work, or you will keep paying for it.
+
+Streaming conflicts with output checks, because you can't unsay what has been shown. Buffer a sentence or a section for checking, or stream progress and hold the final answer until it passes.
+? Policy requires every answer to pass a safety check before users see it. How do you keep the interface feeling responsive?
++ Stream progress updates, and release the answer once it passes
+- Stream the answer, and remove it from the screen if it fails
+- Skip the check for shorter answers, which carry a lower risk
+- Run the check later, and email the user if there is a problem
+= Text removed from the screen has already been read. Progress updates keep people informed without exposing unchecked content.
+
+## Levers, in order
+* Cut waste: smaller tool results, trimmed history, fewer steps.
+* Cache the prefix.
+* **Route**: send easy work to a small model and escalate when a check fails.
+* Move work that can wait to a batch API, which is usually discounted.
+* Cap reasoning and output length where depth adds nothing.
+
+Set alerts on cost per task and on the slowest and dearest 1% of runs, not the average alone. A few looping runs can dominate the bill while the average looks fine.
+? Average cost per run is steady, but the bill has doubled at the same volume of finished tasks. What do you check first?
++ Failed, cancelled or looping runs left out of the average
+- A rise in list prices that the provider did not announce
+- Prompt caching, which charges for each of the reads twice
+- Users writing longer questions than they did last month
+= If the average covers only finished tasks, runaway and abandoned runs are invisible. Count every token spent, then divide by successes.
+! Price one task properly | 45 min
+* Take 100 recent runs of one task. Add up every token, including failed and cancelled runs.
+* Divide by the number of successes. Compare it with the figure you would have quoted from memory.
+* Look at the five most expensive runs and write down why each was expensive.
+* Count how many layers retry a failed model call, and cut it to one.
+
+# evals | deep | 13 | LLM evals and benchmarks
+why: Evals turn "it seems better" into a decision you can defend. They are also what lets you change models without fear.
+
+## Start from failures, not metrics
+Read real outputs first. Go through 50 to 100 traces, note what is wrong with each in plain words, then group the notes. Those groups are your failure types, and they tell you what to measure.
+
+Teams that begin with generic scores such as "helpfulness" end up with numbers that move without meaning anything. A check named after a real failure, such as "cited a host that isn't in the evidence", tells you what to fix.
+
+Public benchmarks help you shortlist models. They don't predict performance on your task, and test questions leak into training data over time.
+? You have an agent in pilot and no evals. What do you do first?
++ Read a sample of real runs and sort the failures into types
+- Choose five standard metrics from a popular evaluation library
+- Ask a strong model to rate each output from one to ten overall
+- Pick the model that ranks highest on a relevant public benchmark
+= You can't measure what you haven't looked at. Error analysis tells you which checks are worth building, and it often finds quick fixes on the way.
+
+## Golden datasets
+A golden set is a collection of inputs with known good outcomes. Quality and coverage matter more than size. Build it from real cases, and make sure it includes:
+
+* common cases, in realistic proportions
+* rare cases with a high cost
+* past failures, each added as it is fixed
+* adversarial inputs
+* cases where the right response is to decline or escalate
+
+Keep a held-out part that you don't look at while tuning. If you tune against every case, your score measures memory. Refresh the set as usage changes, and version it so that scores can be compared.
+? Your score has climbed from 70% to 95% over two months of prompt changes on the same 80 cases, but users see no improvement. What is the likeliest cause?
++ The prompt has been fitted to those 80 cases in particular
+- The users have raised their expectations over the two months
+- The model provider has quietly changed the underlying model
+- The set is too easy, and all prompts would score about 95%
+= Repeated tuning on a fixed set overfits, even without any training. Keep held-out cases, and add new ones from production.
+
+## Choose the cheapest check that works
+| Check | Use for | Watch out for |
+| Code assertion | Format, required fields, valid IDs, forbidden actions, query parses | Can't judge meaning |
+| Reference comparison | Classification, extraction, known answers | Many right answers may exist |
+| LLM as judge | Tone, support by sources, reasoning quality | Bias, drift, needs calibration |
+| Human review | Calibrating the judge, new failure types | Slow and costly, and people disagree |
+
+Work down the table only when the row above can't do the job. A surprising share of important failures can be caught with code.
+? You need to verify that every host named in a report appears in the evidence. Which check fits?
++ Code that extracts host names and compares the two sets
+- A judge model asked if the report seems well supported
+- A weekly human review of a random sample of the reports
+- A similarity score between the report and the evidence
+= This is set membership. Code gives an exact answer on every report for almost nothing. Save judges for questions that need reading.
+
+## Calibrating a judge
+A judge model is a classifier, so evaluate it as one. Have a person label 50 to 100 outputs, run the judge on the same ones, and compare.
+
+Look at agreement **within each class**, not overall accuracy. If 90% of outputs are good, a judge that always says "pass" is 90% accurate and worthless. Report how often it catches real failures and how often it passes real successes.
+
+Known biases include favouring longer answers, favouring the first option in a pair, and favouring its own style. To reduce them, ask one narrow question at a time, prefer pass or fail to a ten-point scale, ask for the reason before the verdict, and swap the order in pairwise comparisons.
+? 92% of outputs are good. Your judge agrees with human labels 92% of the time. What do you conclude?
++ Nothing yet, since a judge that always passes would score the same
+- The judge is reliable, since 92% agreement is a strong result
+- The judge is too strict, since it disagrees on 8% of the cases
+- The human labels are noisy, since perfect agreement was expected
+= Overall agreement hides performance on the rare class. Check what share of the bad outputs the judge actually caught.
+? In pairwise comparison, your judge prefers whichever answer comes first. What is the standard remedy?
++ Run each pair in both orders and keep only consistent verdicts
+- Always place the current production answer in the first position
+- Tell the judge in its prompt that the order has no significance
+- Move to a ten-point scale and score each answer independently
+= Swapping cancels position bias and shows you how often it was deciding the outcome. An instruction alone reduces it unevenly.
+
+## Is the difference real?
+Small test sets give wide error bars. Before you celebrate a gain, check whether it is larger than the noise.
+~ evalci
+Models vary between runs, so repeat each case and look at the pass rate. For agents, ask whether you need success **at least once** in k tries, which suits a tool with a person choosing, or **every time**, which suits automation. At 75% per try, three tries give 98% for the first and 42% for the second.
+
+When you compare two versions on the same cases, look at the cases that changed. "Fixed 9, broke 2" is clearer than two percentages.
+? Version A passes 41 of 50 cases and version B passes 44 of 50. What can you say?
++ The gap is within the noise, so look at changed cases or add more
+- B is better by six points, which is enough evidence to ship it
+- A and B are equal, since any difference below 10 points is zero
+- B is worse, since its gains must have come from overfitting
+= With 50 cases the 95% interval is roughly ten points either side. B may be better, but this doesn't show it. A paired look at the changed cases gets more from the same data.
+
+## Evaluating agents
+Grade the **outcome** first: did the environment end in the right state? Then look at the **path** for things that matter in themselves, such as forbidden actions, wasted steps or missing evidence.
+
+Don't demand one exact sequence of steps. Good agents find valid routes you didn't think of, and a strict path check punishes them.
+
+Run a fast set on every change and a fuller one before release, and score a sample of live traffic. Regression cases should pass almost always. Capability cases should be hard enough to fail often, or they can't show progress.
+? An agent isolates the right host by an unexpected but permitted route. The eval fails it for not following the reference steps. What should change?
++ The eval, so that it grades the end state and forbidden actions
+- The agent, so that it follows the reference steps in future
+- The reference, by adding this route as a second exact sequence
+- Nothing, since consistent paths are what the eval is there for
+= Listing every valid route never ends. Grade the result, and put separate checks on the few path properties that you care about.
+! Build a real eval | 2 hours
+* Read 30 recent runs and write one plain sentence about each failure. Group them.
+* Turn the largest group into a check. Use code if code can do it.
+* If it needs a judge, label 50 outputs yourself and measure the judge on passes and failures separately.
+* Run it on two versions, with several repeats, and report the interval as well as the score.
